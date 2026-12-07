@@ -2,12 +2,12 @@ package config
 
 import (
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/0xJacky/Nginx-UI/internal/config"
 	"github.com/0xJacky/Nginx-UI/internal/helper"
+	"github.com/0xJacky/Nginx-UI/internal/nginx"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/query"
 	"github.com/gin-gonic/gin"
@@ -51,9 +51,13 @@ func Rename(c *gin.Context) {
 		return
 	}
 
-	stat, err := os.Stat(origFullPath)
+	stat, err := nginx.Stat(origFullPath)
 	if err != nil {
 		cosy.ErrHandler(c, err)
+		return
+	}
+
+	if !stat.IsDir() && rejectManagedSiteFile(c, origFullPath) {
 		return
 	}
 
@@ -65,14 +69,29 @@ func Rename(c *gin.Context) {
 		}
 	}
 
-	if helper.FileExists(newFullPath) {
+	// Nothing may be moved into, out of or over the nginx modules
+	// directory, whose files load_module trusts without the two-factor
+	// step-up: neither end may lie in it or hold it.
+	for _, path := range []string{origFullPath, newFullPath} {
+		if err = config.ValidateConfigWritePath(path); err != nil {
+			cosy.ErrHandler(c, err)
+			return
+		}
+	}
+
+	destinationExists, err := nginx.Exists(newFullPath)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+	if destinationExists {
 		c.JSON(http.StatusNotAcceptable, gin.H{
 			"message": "target file already exists",
 		})
 		return
 	}
 
-	err = os.Rename(origFullPath, newFullPath)
+	err = nginx.Rename(origFullPath, newFullPath)
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
@@ -112,7 +131,7 @@ func Rename(c *gin.Context) {
 	})
 
 	if len(json.SyncNodeIds) > 0 {
-		err = config.SyncRenameOnRemoteServer(origFullPath, newFullPath, json.SyncNodeIds)
+		err = config.SyncRenameOnRemoteServer(c.Request.Context(), origFullPath, newFullPath, json.SyncNodeIds)
 		if err != nil {
 			cosy.ErrHandler(c, err)
 			return

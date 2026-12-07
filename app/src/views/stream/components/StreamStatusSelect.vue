@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { SiteStatus } from '@/api/site'
 import type { CheckedType } from '@/types'
-import { Modal } from 'ant-design-vue'
+import { Modal } from 'antdv-next'
 import stream from '@/api/stream'
 import { ConfigStatus } from '@/constants'
 
@@ -52,7 +52,9 @@ function onChangeStatus(checked: CheckedType) {
   // Save original status to restore if user cancels
   const originalStatus = status.value
 
-  const action = isChecked ? $gettext('enable') : $gettext('disable')
+  const action = isChecked
+    ? $gettext('enable')
+    : $gettext('disable')
 
   modal.confirm({
     title: $gettext('Do you want to %{action} this stream?', { action }),

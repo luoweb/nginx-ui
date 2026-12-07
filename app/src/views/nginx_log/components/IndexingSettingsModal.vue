@@ -1,7 +1,8 @@
 <script setup lang="tsx">
-import { CheckCircleOutlined, CloseCircleOutlined, DownloadOutlined, HeartOutlined, InfoCircleOutlined, MailOutlined, ThunderboltOutlined, WarningOutlined } from '@ant-design/icons-vue'
+import { CheckCircleOutlined, CloseCircleOutlined, DownloadOutlined, HeartOutlined, InfoCircleOutlined, MailOutlined, ThunderboltOutlined, WarningOutlined } from '@antdv-next/icons'
 import geolite from '@/api/geolite'
 import GeoLiteDownload from '@/components/GeoLiteDownload'
+import { List, ListItem, ListItemMeta } from '@/components/List'
 
 interface Props {
   loading?: boolean
@@ -47,37 +48,38 @@ const systemRequirements = [
     title: $gettext('CPU'),
     requirement: $gettext('1 core minimum'),
     recommended: $gettext('2+ cores recommended'),
-    icon: <CheckCircleOutlined class="text-green-500" />,
+    icon: markRaw(<CheckCircleOutlined class="text-green-500" />),
   },
   {
     title: $gettext('Memory'),
-    requirement: $gettext('1GB RAM minimum'),
-    recommended: $gettext('4GB+ RAM recommended'),
-    icon: <CheckCircleOutlined class="text-green-500" />,
+    requirement: $gettext('Indexing batches shrink to fit the available memory'),
+    recommended: $gettext('More memory indexes large logs faster'),
+    icon: markRaw(<CheckCircleOutlined class="text-green-500" />),
   },
   {
     title: $gettext('Storage'),
-    requirement: $gettext('At least 20GB available disk space'),
+    requirement: $gettext('About a quarter of the size of the logs'),
     recommended: $gettext('SSD storage for better I/O performance'),
-    icon: <CheckCircleOutlined class="text-green-500" />,
+    icon: markRaw(<CheckCircleOutlined class="text-green-500" />),
   },
 ]
 
+// From the logstore benchmark, see internal/nginx_log/logstore/DESIGN.md.
 const performanceStats = [
   {
-    metric: $gettext('Production Pipeline'),
-    value: '~10,000/sec',
-    description: $gettext('Complete indexing with search capabilities'),
+    metric: $gettext('Indexing'),
+    value: '~1 µs',
+    description: $gettext('CPU time to parse and store one log line'),
   },
   {
-    metric: $gettext('Parser Performance'),
-    value: '~932K/sec',
-    description: $gettext('SIMD-optimized stream processing'),
+    metric: $gettext('Index Size'),
+    value: '~29 B',
+    description: $gettext('Per log line, about 0.16x the raw log'),
   },
   {
-    metric: $gettext('Memory Design'),
-    value: 'Zero-allocation',
-    description: $gettext('Advanced memory pooling system'),
+    metric: $gettext('Log Viewer Page'),
+    value: '~20 ms',
+    description: $gettext('Results with IP and path facets and statistics'),
   },
 ]
 
@@ -106,7 +108,7 @@ function handleCancel() {
     <div class="space-y-6">
       <!-- Warning Alert -->
       <AAlert
-        :message="$gettext('Resource Usage Warning')"
+        :title="$gettext('Resource Usage Warning')"
         :description="$gettext('Enabling advanced log indexing will consume significant computational resources including CPU and memory. Please ensure your system meets the minimum requirements before proceeding.')"
         type="warning"
         show-icon
@@ -120,13 +122,13 @@ function handleCancel() {
           {{ $gettext('System Requirements') }}
         </ATypographyTitle>
 
-        <AList
+        <List
           :data-source="systemRequirements"
           item-layout="horizontal"
         >
           <template #renderItem="{ item }">
-            <AListItem>
-              <AListItemMeta>
+            <ListItem>
+              <ListItemMeta>
                 <template #avatar>
                   <component :is="item.icon" />
                 </template>
@@ -155,12 +157,12 @@ function handleCancel() {
                     </div>
                   </div>
                 </template>
-              </AListItemMeta>
-            </AListItem>
+              </ListItemMeta>
+            </ListItem>
           </template>
-        </AList>
+        </List>
 
-        <!-- Subtle note about Bleve index storage location -->
+        <!-- Subtle note about the index storage location -->
         <div class="mt-2">
           <ATypographyText type="secondary" class="text-xs">
             {{ $gettext('* Index files are stored in the "log-index" directory within your Nginx UI config path by default.') }}
@@ -212,7 +214,7 @@ function handleCancel() {
 
         <div class="mt-3">
           <ATypographyText type="secondary" class="text-xs">
-            {{ $gettext('* Performance metrics measured on Apple M2 Pro (12-core) with 32GB RAM. Actual performance may vary based on your hardware configuration.') }}
+            {{ $gettext('* Measured on Apple M2 Pro with 100,000 combined-format log lines. Actual performance may vary based on your hardware configuration.') }}
           </ATypographyText>
         </div>
       </div>
@@ -229,11 +231,11 @@ function handleCancel() {
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div class="flex items-center space-x-2">
             <CheckCircleOutlined class="text-green-500" />
-            <ATypographyText>{{ $gettext('Zero-allocation pipeline') }}</ATypographyText>
+            <ATypographyText>{{ $gettext('Compressed columnar storage') }}</ATypographyText>
           </div>
           <div class="flex items-center space-x-2">
             <CheckCircleOutlined class="text-green-500" />
-            <ATypographyText>{{ $gettext('Dynamic shard management') }}</ATypographyText>
+            <ATypographyText>{{ $gettext('Field filters in the search box') }}</ATypographyText>
           </div>
           <div class="flex items-center space-x-2">
             <CheckCircleOutlined class="text-green-500" />
@@ -253,7 +255,7 @@ function handleCancel() {
           </div>
           <div class="flex items-center space-x-2">
             <CheckCircleOutlined class="text-green-500" />
-            <ATypographyText>{{ $gettext('Full-text search support') }}</ATypographyText>
+            <ATypographyText>{{ $gettext('Substring search over the raw line') }}</ATypographyText>
           </div>
           <div class="flex items-center space-x-2">
             <CheckCircleOutlined class="text-green-500" />
@@ -269,7 +271,7 @@ function handleCancel() {
           </div>
           <div class="flex items-center space-x-2">
             <CheckCircleOutlined class="text-green-500" />
-            <ATypographyText>{{ $gettext('Error pattern recognition') }}</ATypographyText>
+            <ATypographyText>{{ $gettext('Error log indexing') }}</ATypographyText>
           </div>
           <div class="flex items-center space-x-2">
             <CheckCircleOutlined class="text-green-500" />
@@ -310,7 +312,7 @@ function handleCancel() {
 
       <!-- Final Warning -->
       <AAlert
-        :message="$gettext('Confirmation Required')"
+        :title="$gettext('Confirmation Required')"
         :description="$gettext('By enabling advanced indexing, you acknowledge that your system meets the requirements and understand the performance implications. This will start indexing existing log files immediately.')"
         type="info"
         show-icon
@@ -321,7 +323,7 @@ function handleCancel() {
 </template>
 
 <style scoped lang="less">
-:deep(.ant-list-item-meta-description) {
+:deep(.nui-list-item-meta-description) {
   margin-top: 8px;
 }
 </style>

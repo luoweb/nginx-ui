@@ -2,13 +2,18 @@
 import { throttle } from 'lodash'
 import { storeToRefs } from 'pinia'
 import settings from '@/api/settings'
-import PageHeader from '@/components/PageHeader'
-import { useSettingsStore, useUserStore } from '@/pinia'
+import Breadcrumb from '@/components/Breadcrumb'
+import MFANudgeBanner from '@/components/MFANudgeBanner'
+import { useRouteHashScroll } from '@/composables/useRouteHashScroll'
+import { useSettingsStore, useUserStore, useWebSocketEventBusStore } from '@/pinia'
 import { useNodeAvailabilityStore } from '@/pinia/moudule/nodeAvailability'
 import { useProxyAvailabilityStore } from '@/pinia/moudule/proxyAvailability'
+import { usePluginLoader } from '@/plugin'
 import FooterLayout from './FooterLayout.vue'
 import HeaderLayout from './HeaderLayout.vue'
 import SideBar from './SideBar.vue'
+
+const { handleRouteEnter } = useRouteHashScroll()
 
 const drawerVisible = ref(false)
 const collapsed = ref(false)
@@ -37,10 +42,14 @@ settings.get_server_name().then(r => {
   server_name.value = r.name
 })
 
-// Initialize stores monitoring after user is logged in and layout is mounted
+// Initialize stores monitoring after user is logged in and layout is mounted.
+// Upstream availability is not started here: the pages that render it subscribe
+// through useProxyAvailability(), so the socket only exists while it is needed.
 const proxyAvailabilityStore = useProxyAvailabilityStore()
 const nodeAvailabilityStore = useNodeAvailabilityStore()
+const websocketEventBus = useWebSocketEventBusStore()
 const userStore = useUserStore()
+const pluginLoader = usePluginLoader()
 
 onMounted(() => {
   // Initialize layout
@@ -48,20 +57,24 @@ onMounted(() => {
 
   void userStore.refreshTwoFAStatus()
 
-  // Start monitoring for upstream availability
-  proxyAvailabilityStore.startMonitoring()
-
   // Start monitoring for node availability
   nodeAvailabilityStore.startMonitoring()
+
+  // Load plugin bundles once the authenticated layout is up. It never
+  // rejects: a broken plugin is reported through the plugin store.
+  void pluginLoader.load()
 })
 
 onUnmounted(() => {
   // Remove resize listener
   removeEventListener('resize', init)
 
-  // Stop monitoring when layout is unmounted
-  proxyAvailabilityStore.stopMonitoring()
+  // Leaving the authenticated layout (logout) closes every session-bound
+  // socket right away instead of leaving them streaming for a session that
+  // has ended.
+  proxyAvailabilityStore.shutdownMonitoring()
   nodeAvailabilityStore.stopMonitoring()
+  websocketEventBus.disconnect()
 })
 
 const breadList = ref([])
@@ -76,7 +89,7 @@ provide('breadList', breadList)
         v-model:open="drawerVisible"
         :closable="false"
         placement="left"
-        width="256"
+        :size="256"
         @close="drawerVisible = false"
       >
         <SideBar />
@@ -96,14 +109,21 @@ provide('breadList', breadList)
 
     <ALayout class="main-container">
       <ALayoutHeader :style="{ position: 'sticky', top: '0', zIndex: 10, width: '100%' }">
-        <HeaderLayout @click-un-fold="drawerVisible = true" />
+        <HeaderLayout
+          :show-node="collapsed || hideLayoutSidebar"
+          :is-mobile="hideLayoutSidebar"
+          @click-un-fold="drawerVisible = true"
+        />
       </ALayoutHeader>
 
       <ALayoutContent>
-        <PageHeader />
+        <div v-if="hideLayoutSidebar" class="mobile-breadcrumb">
+          <Breadcrumb show-node compact />
+        </div>
+        <MFANudgeBanner />
         <div class="router-view">
           <RouterView v-slot="{ Component, route }">
-            <Transition name="slide-fade">
+            <Transition name="slide-fade" @after-enter="handleRouteEnter">
               <component
                 :is="Component"
                 :key="route.path"
@@ -132,24 +152,53 @@ provide('breadList', breadList)
     display: none;
   }
 }
+
+// Phone headers are full of icons, so the breadcrumb gets its own slim row.
+.mobile-breadcrumb {
+  display: flex;
+  align-items: center;
+  height: 40px;
+  padding: 0 20px;
+  overflow: hidden;
+  background: #fff;
+  border-bottom: 1px solid #e8e8e8;
+}
+
+// Same surface the old page header used.
+.dark .mobile-breadcrumb {
+  background: #090909;
+  border-bottom-color: transparent;
+}
 </style>
 
 <style lang="less">
+// The collapse trigger is position: fixed at the bottom of the viewport, so the
+// sticky sidebar has to stop above it. Keep in sync with the Layout
+// `triggerHeight` theme token.
+@sider-trigger-height: 48px;
+
 .layout-sider .sidebar {
-  ul.ant-menu-inline.ant-menu-root {
-    height: calc(100vh - 160px);
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - @sider-trigger-height);
+
+  > .logo, > .indicator {
+    flex: none;
+  }
+
+  // Let the menu take whatever is left below the logo and the node indicator
+  // rather than subtracting a fixed offset, which hides the last entries as
+  // soon as either of them changes height. ant-menu-root also covers the
+  // collapsed menu, which renders as ant-menu-vertical.
+  > ul.ant-menu-root {
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
 
     .ant-menu-item {
       width: unset;
     }
-  }
-
-  ul.ant-menu-inline-collapsed {
-    height: calc(100vh - 200px);
-    overflow-y: auto;
-    overflow-x: hidden;
   }
 }
 </style>
@@ -203,7 +252,7 @@ body {
   max-height: 250px;
 }
 
-.header-notice-wrapper .ant-tabs-tabpane-active {
+.header-notice-wrapper .ant-tabs-content-active {
   overflow-y: scroll;
 }
 
@@ -223,6 +272,7 @@ body {
     }
     position: relative;
   }
+
 }
 
 .ant-layout-footer {

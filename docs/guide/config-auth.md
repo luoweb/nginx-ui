@@ -17,6 +17,24 @@ By default, if you do not set the `IPWhiteList`, all IP addresses are allowed to
 Once you set the `IPWhiteList`, only the users from IP addresses in the list and `127.0.0.1` can access the Nginx UI,
 others will receive a `403 Forbidden` error.
 
+## TrustedProxies
+- Type: `string`
+- Example: `127.0.0.1`
+
+```ini
+[auth]
+TrustedProxies = 127.0.0.1
+TrustedProxies = ::1
+TrustedProxies = 10.0.0.0/8
+```
+
+`TrustedProxies` controls which direct proxy IP addresses or CIDRs may supply
+`X-Forwarded-For` and `X-Real-IP`. Leave it empty when Nginx UI is not behind a
+reverse proxy. The official Docker image automatically trusts only its bundled
+loopback Nginx proxy. Custom reverse proxies must be listed explicitly, and the
+application must be restarted after changing this setting. Never use
+`0.0.0.0/0` or `::/0`.
+
 ## BanThresholdMinutes
 - Type: `int`
 - Default: `10`
@@ -28,3 +46,37 @@ By default, if a user fails to log in 10 times within 10 minutes, the user will 
 - Default: `10`
 
 By default, a user can try to log in 10 times within 10 minutes.
+
+## SecureSessionTimeoutMinutes
+- Type: `int`
+- Default: `10`
+
+Controls how many minutes a successful TOTP or passkey verification authorizes
+protected operations. The setting does not change the normal login session
+lifetime. Values must be positive; missing, zero, and negative values use the
+10-minute default.
+
+## MFARequired
+- Type: `bool`
+- Default: `false`, but new installations save `true`
+- Environment variable: `NGINX_UI_AUTH_MFA_REQUIRED`
+
+Requires TOTP or a usable passkey for every account at its next sign-in.
+Existing sessions remain active. Individual account requirements remain in
+effect when this global setting is disabled.
+
+The install wizard, and a skip installation deployment that creates its
+[predefined user](./env#predefined-user) in an unused database, turn this on
+unless `NGINX_UI_AUTH_MFA_REQUIRED=false` is set or the wizard switch is turned
+off. Writing `MFARequired = false` into a pre-seeded `app.ini` does not opt out,
+because Nginx UI saves every key on its first start; use the environment
+variable. Existing installations keep their value when they upgrade. See
+[MFA policy and recovery](./mfa#new-installations).
+
+## MFARequiredForSSO
+- Type: `bool`
+- Default: `false`
+
+When enabled, OIDC and Casdoor sign-ins also require local MFA verification
+for enrolled accounts and enrollment for accounts with an effective MFA
+requirement. See [MFA policy and recovery](./mfa).

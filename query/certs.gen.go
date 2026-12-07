@@ -37,8 +37,10 @@ func newCert(db *gorm.DB, opts ...gen.DOOption) cert {
 	_cert.Filename = field.NewString(tableName, "filename")
 	_cert.SSLCertificatePath = field.NewString(tableName, "ssl_certificate_path")
 	_cert.SSLCertificateKeyPath = field.NewString(tableName, "ssl_certificate_key_path")
+	_cert.Fingerprint = field.NewString(tableName, "fingerprint")
 	_cert.AutoCert = field.NewInt(tableName, "auto_cert")
 	_cert.ChallengeMethod = field.NewString(tableName, "challenge_method")
+	_cert.Profile = field.NewString(tableName, "profile")
 	_cert.DnsCredentialID = field.NewUint64(tableName, "dns_credential_id")
 	_cert.ACMEUserID = field.NewUint64(tableName, "acme_user_id")
 	_cert.KeyType = field.NewString(tableName, "key_type")
@@ -46,14 +48,28 @@ func newCert(db *gorm.DB, opts ...gen.DOOption) cert {
 	_cert.Resource = field.NewField(tableName, "resource")
 	_cert.SyncNodeIds = field.NewField(tableName, "sync_node_ids")
 	_cert.MustStaple = field.NewBool(tableName, "must_staple")
-	_cert.LegoDisableCNAMESupport = field.NewBool(tableName, "lego_disable_cname_support")
+	_cert.ChallengeConfig = field.NewField(tableName, "challenge_config")
+	_cert.EnableCommonName = field.NewBool(tableName, "enable_common_name")
 	_cert.RevokeOld = field.NewBool(tableName, "revoke_old")
 	_cert.SelfSignedConfig = field.NewField(tableName, "self_signed_config")
 	_cert.LastAutoRenewAt = field.NewTime(tableName, "last_auto_renew_at")
 	_cert.LastAutoRenewError = field.NewString(tableName, "last_auto_renew_error")
+	_cert.NextAutoRenewAt = field.NewTime(tableName, "next_auto_renew_at")
+	_cert.LastRenewalInfoCheckAt = field.NewTime(tableName, "last_renewal_info_check_at")
+	_cert.AutoRenewScheduleFingerprint = field.NewString(tableName, "auto_renew_schedule_fingerprint")
+	_cert.LastExpiryNotifyAt = field.NewTime(tableName, "last_expiry_notify_at")
+	_cert.LastExpiryNotifyNotAfter = field.NewTime(tableName, "last_expiry_notify_not_after")
+	_cert.LastExpiryNotifyStage = field.NewString(tableName, "last_expiry_notify_stage")
+	_cert.LastDeploymentIssueHash = field.NewString(tableName, "last_deployment_issue_hash")
+	_cert.LastDeploymentIssueNotifyAt = field.NewTime(tableName, "last_deployment_issue_notify_at")
 	_cert.Status = field.NewString(tableName, "status")
 	_cert.LastError = field.NewString(tableName, "last_error")
 	_cert.LastAttemptAt = field.NewTime(tableName, "last_attempt_at")
+	_cert.DelegatedNodeID = field.NewUint64(tableName, "delegated_node_id")
+	_cert.DelegatedConfigName = field.NewString(tableName, "delegated_config_name")
+	_cert.RemoteSSLCertificatePath = field.NewString(tableName, "remote_ssl_certificate_path")
+	_cert.RemoteSSLCertificateKeyPath = field.NewString(tableName, "remote_ssl_certificate_key_path")
+	_cert.AutoCertDisabledBy = field.NewString(tableName, "auto_cert_disabled_by")
 	_cert.DnsCredential = certBelongsToDnsCredential{
 		db: db.Session(&gorm.Session{}),
 
@@ -74,34 +90,50 @@ func newCert(db *gorm.DB, opts ...gen.DOOption) cert {
 type cert struct {
 	certDo
 
-	ALL                     field.Asterisk
-	ID                      field.Uint64
-	CreatedAt               field.Time
-	UpdatedAt               field.Time
-	DeletedAt               field.Field
-	Name                    field.String
-	Domains                 field.Field
-	Filename                field.String
-	SSLCertificatePath      field.String
-	SSLCertificateKeyPath   field.String
-	AutoCert                field.Int
-	ChallengeMethod         field.String
-	DnsCredentialID         field.Uint64
-	ACMEUserID              field.Uint64
-	KeyType                 field.String
-	Log                     field.String
-	Resource                field.Field
-	SyncNodeIds             field.Field
-	MustStaple              field.Bool
-	LegoDisableCNAMESupport field.Bool
-	RevokeOld               field.Bool
-	SelfSignedConfig        field.Field
-	LastAutoRenewAt         field.Time
-	LastAutoRenewError      field.String
-	Status                  field.String
-	LastError               field.String
-	LastAttemptAt           field.Time
-	DnsCredential           certBelongsToDnsCredential
+	ALL                          field.Asterisk
+	ID                           field.Uint64
+	CreatedAt                    field.Time
+	UpdatedAt                    field.Time
+	DeletedAt                    field.Field
+	Name                         field.String
+	Domains                      field.Field
+	Filename                     field.String
+	SSLCertificatePath           field.String
+	SSLCertificateKeyPath        field.String
+	Fingerprint                  field.String
+	AutoCert                     field.Int
+	ChallengeMethod              field.String
+	Profile                      field.String
+	DnsCredentialID              field.Uint64
+	ACMEUserID                   field.Uint64
+	KeyType                      field.String
+	Log                          field.String
+	Resource                     field.Field
+	SyncNodeIds                  field.Field
+	MustStaple                   field.Bool
+	ChallengeConfig              field.Field
+	EnableCommonName             field.Bool
+	RevokeOld                    field.Bool
+	SelfSignedConfig             field.Field
+	LastAutoRenewAt              field.Time
+	LastAutoRenewError           field.String
+	NextAutoRenewAt              field.Time
+	LastRenewalInfoCheckAt       field.Time
+	AutoRenewScheduleFingerprint field.String
+	LastExpiryNotifyAt           field.Time
+	LastExpiryNotifyNotAfter     field.Time
+	LastExpiryNotifyStage        field.String
+	LastDeploymentIssueHash      field.String
+	LastDeploymentIssueNotifyAt  field.Time
+	Status                       field.String
+	LastError                    field.String
+	LastAttemptAt                field.Time
+	DelegatedNodeID              field.Uint64
+	DelegatedConfigName          field.String
+	RemoteSSLCertificatePath     field.String
+	RemoteSSLCertificateKeyPath  field.String
+	AutoCertDisabledBy           field.String
+	DnsCredential                certBelongsToDnsCredential
 
 	ACMEUser certBelongsToACMEUser
 
@@ -129,8 +161,10 @@ func (c *cert) updateTableName(table string) *cert {
 	c.Filename = field.NewString(table, "filename")
 	c.SSLCertificatePath = field.NewString(table, "ssl_certificate_path")
 	c.SSLCertificateKeyPath = field.NewString(table, "ssl_certificate_key_path")
+	c.Fingerprint = field.NewString(table, "fingerprint")
 	c.AutoCert = field.NewInt(table, "auto_cert")
 	c.ChallengeMethod = field.NewString(table, "challenge_method")
+	c.Profile = field.NewString(table, "profile")
 	c.DnsCredentialID = field.NewUint64(table, "dns_credential_id")
 	c.ACMEUserID = field.NewUint64(table, "acme_user_id")
 	c.KeyType = field.NewString(table, "key_type")
@@ -138,14 +172,28 @@ func (c *cert) updateTableName(table string) *cert {
 	c.Resource = field.NewField(table, "resource")
 	c.SyncNodeIds = field.NewField(table, "sync_node_ids")
 	c.MustStaple = field.NewBool(table, "must_staple")
-	c.LegoDisableCNAMESupport = field.NewBool(table, "lego_disable_cname_support")
+	c.ChallengeConfig = field.NewField(table, "challenge_config")
+	c.EnableCommonName = field.NewBool(table, "enable_common_name")
 	c.RevokeOld = field.NewBool(table, "revoke_old")
 	c.SelfSignedConfig = field.NewField(table, "self_signed_config")
 	c.LastAutoRenewAt = field.NewTime(table, "last_auto_renew_at")
 	c.LastAutoRenewError = field.NewString(table, "last_auto_renew_error")
+	c.NextAutoRenewAt = field.NewTime(table, "next_auto_renew_at")
+	c.LastRenewalInfoCheckAt = field.NewTime(table, "last_renewal_info_check_at")
+	c.AutoRenewScheduleFingerprint = field.NewString(table, "auto_renew_schedule_fingerprint")
+	c.LastExpiryNotifyAt = field.NewTime(table, "last_expiry_notify_at")
+	c.LastExpiryNotifyNotAfter = field.NewTime(table, "last_expiry_notify_not_after")
+	c.LastExpiryNotifyStage = field.NewString(table, "last_expiry_notify_stage")
+	c.LastDeploymentIssueHash = field.NewString(table, "last_deployment_issue_hash")
+	c.LastDeploymentIssueNotifyAt = field.NewTime(table, "last_deployment_issue_notify_at")
 	c.Status = field.NewString(table, "status")
 	c.LastError = field.NewString(table, "last_error")
 	c.LastAttemptAt = field.NewTime(table, "last_attempt_at")
+	c.DelegatedNodeID = field.NewUint64(table, "delegated_node_id")
+	c.DelegatedConfigName = field.NewString(table, "delegated_config_name")
+	c.RemoteSSLCertificatePath = field.NewString(table, "remote_ssl_certificate_path")
+	c.RemoteSSLCertificateKeyPath = field.NewString(table, "remote_ssl_certificate_key_path")
+	c.AutoCertDisabledBy = field.NewString(table, "auto_cert_disabled_by")
 
 	c.fillFieldMap()
 
@@ -162,7 +210,7 @@ func (c *cert) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 }
 
 func (c *cert) fillFieldMap() {
-	c.fieldMap = make(map[string]field.Expr, 28)
+	c.fieldMap = make(map[string]field.Expr, 44)
 	c.fieldMap["id"] = c.ID
 	c.fieldMap["created_at"] = c.CreatedAt
 	c.fieldMap["updated_at"] = c.UpdatedAt
@@ -172,8 +220,10 @@ func (c *cert) fillFieldMap() {
 	c.fieldMap["filename"] = c.Filename
 	c.fieldMap["ssl_certificate_path"] = c.SSLCertificatePath
 	c.fieldMap["ssl_certificate_key_path"] = c.SSLCertificateKeyPath
+	c.fieldMap["fingerprint"] = c.Fingerprint
 	c.fieldMap["auto_cert"] = c.AutoCert
 	c.fieldMap["challenge_method"] = c.ChallengeMethod
+	c.fieldMap["profile"] = c.Profile
 	c.fieldMap["dns_credential_id"] = c.DnsCredentialID
 	c.fieldMap["acme_user_id"] = c.ACMEUserID
 	c.fieldMap["key_type"] = c.KeyType
@@ -181,14 +231,28 @@ func (c *cert) fillFieldMap() {
 	c.fieldMap["resource"] = c.Resource
 	c.fieldMap["sync_node_ids"] = c.SyncNodeIds
 	c.fieldMap["must_staple"] = c.MustStaple
-	c.fieldMap["lego_disable_cname_support"] = c.LegoDisableCNAMESupport
+	c.fieldMap["challenge_config"] = c.ChallengeConfig
+	c.fieldMap["enable_common_name"] = c.EnableCommonName
 	c.fieldMap["revoke_old"] = c.RevokeOld
 	c.fieldMap["self_signed_config"] = c.SelfSignedConfig
 	c.fieldMap["last_auto_renew_at"] = c.LastAutoRenewAt
 	c.fieldMap["last_auto_renew_error"] = c.LastAutoRenewError
+	c.fieldMap["next_auto_renew_at"] = c.NextAutoRenewAt
+	c.fieldMap["last_renewal_info_check_at"] = c.LastRenewalInfoCheckAt
+	c.fieldMap["auto_renew_schedule_fingerprint"] = c.AutoRenewScheduleFingerprint
+	c.fieldMap["last_expiry_notify_at"] = c.LastExpiryNotifyAt
+	c.fieldMap["last_expiry_notify_not_after"] = c.LastExpiryNotifyNotAfter
+	c.fieldMap["last_expiry_notify_stage"] = c.LastExpiryNotifyStage
+	c.fieldMap["last_deployment_issue_hash"] = c.LastDeploymentIssueHash
+	c.fieldMap["last_deployment_issue_notify_at"] = c.LastDeploymentIssueNotifyAt
 	c.fieldMap["status"] = c.Status
 	c.fieldMap["last_error"] = c.LastError
 	c.fieldMap["last_attempt_at"] = c.LastAttemptAt
+	c.fieldMap["delegated_node_id"] = c.DelegatedNodeID
+	c.fieldMap["delegated_config_name"] = c.DelegatedConfigName
+	c.fieldMap["remote_ssl_certificate_path"] = c.RemoteSSLCertificatePath
+	c.fieldMap["remote_ssl_certificate_key_path"] = c.RemoteSSLCertificateKeyPath
+	c.fieldMap["auto_cert_disabled_by"] = c.AutoCertDisabledBy
 
 }
 

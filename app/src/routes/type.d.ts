@@ -1,4 +1,4 @@
-import type { AntDesignOutlinedIconType } from '@ant-design/icons-vue/lib/icons/AntDesignOutlined'
+import type { Component } from 'vue'
 
 // src/types/vue-router.d.ts
 import 'vue-router'
@@ -10,7 +10,7 @@ import 'vue-router'
 declare module 'vue-router' {
   interface RouteMeta {
     name: (() => string)
-    icon?: AntDesignOutlinedIconType
+    icon?: Component
     hiddenInSidebar?: boolean | (() => boolean)
     hideChildren?: boolean
     noAuth?: boolean
@@ -18,5 +18,11 @@ declare module 'vue-router' {
     error?: () => string
     lastRouteName?: string
     modules?: string[]
+    /** Id of the plugin that contributed this route. */
+    pluginId?: string
+    /** Name of the top level sidebar entry this plugin route is nested under. */
+    pluginParent?: string
+    /** Sort order of this plugin route inside its sidebar group. */
+    pluginOrder?: number
   }
 }

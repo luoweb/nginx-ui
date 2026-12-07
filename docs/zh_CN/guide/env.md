@@ -33,6 +33,12 @@
 | IPWhiteList         | NGINX_UI_AUTH_IP_WHITE_LIST         |
 | BanThresholdMinutes | NGINX_UI_AUTH_BAN_THRESHOLD_MINUTES |
 | MaxAttempts         | NGINX_UI_AUTH_MAX_ATTEMPTS          |
+| MFARequired         | NGINX_UI_AUTH_MFA_REQUIRED          |
+| MFARequiredForSSO   | NGINX_UI_AUTH_MFA_REQUIRED_FOR_SSO  |
+
+新安装的实例默认开启“对所有用户强制启用 MFA”。如需关闭，请在首次启动前设置
+`NGINX_UI_AUTH_MFA_REQUIRED=false`。与其他环境变量一样，它在每次启动时都会覆盖 `app.ini`，
+如果之后想在偏好设置中管理该策略，请移除此变量。详见 [MFA 策略与恢复](/guide/mfa#new-installations)（英文）。
 
 ## Casdoor
 
@@ -56,6 +62,7 @@
 | RedirectUri     | NGINX_UI_OIDC_REDIRECT_URI  |
 | Scopes          | NGINX_UI_OIDC_SCOPES        |
 | Identifier      | NGINX_UI_OIDC_IDENTIFIER    |
+| TrustUnverifiedEmail | NGINX_UI_OIDC_TRUST_UNVERIFIED_EMAIL |
 
 ## Cert
 
@@ -84,7 +91,9 @@
 | 配置                 | 环境变量                               |
 |--------------------|------------------------------------|
 | GithubProxy        | NGINX_UI_HTTP_GITHUB_PROXY         |
+| HTTPProxy          | NGINX_UI_HTTP_HTTP_PROXY           |
 | InsecureSkipVerify | NGINX_UI_HTTP_INSECURE_SKIP_VERIFY |
+| WebSocketTrustedOrigins | NGINX_UI_HTTP_WEBSOCKET_TRUSTED_ORIGINS |
 
 ## Logrotate
 
@@ -109,14 +118,19 @@
 | LogDirWhiteList | NGINX_UI_NGINX_LOG_DIR_WHITE_LIST |
 | StubStatusPort  | NGINX_UI_NGINX_STUB_STATUS_PORT   |
 | ContainerName   | NGINX_UI_NGINX_CONTAINER_NAME     |
+| MaintenanceDir  | NGINX_UI_NGINX_MAINTENANCE_DIR    |
 | MaintenanceTemplate | NGINX_UI_NGINX_MAINTENANCE_TEMPLATE |
 
 ## Nginx Log
 
-| 配置                     | 环境变量                                       |
-|-------------------------|-----------------------------------------------|
-| IndexingEnabled | NGINX_UI_NGINX_LOG_INDEXING_ENABLED |
-| IndexPath               | NGINX_UI_NGINX_LOG_INDEX_PATH                |
+| 配置 | 环境变量 |
+|---|---|
+| [IndexingEnabled](./config-nginx-log.md#indexingenabled) | NGINX_UI_NGINX_LOG_INDEXING_ENABLED |
+| [IndexPath](./config-nginx-log.md#indexpath) | NGINX_UI_NGINX_LOG_INDEX_PATH |
+| [IncrementalIndexInterval](./config-nginx-log.md#incrementalindexinterval) | NGINX_UI_NGINX_LOG_INCREMENTAL_INDEX_INTERVAL |
+| [MaxConcurrentIndexTasks](./config-nginx-log.md#maxconcurrentindextasks) | NGINX_UI_NGINX_LOG_MAX_CONCURRENT_INDEX_TASKS |
+| [IndexCustomMMDB](./config-nginx-log.md#indexcustommmdb) | NGINX_UI_NGINX_LOG_INDEX_CUSTOM_MMDB |
+| [GeoMapPath](./config-nginx-log.md#geomappath) | NGINX_UI_NGINX_LOG_GEO_MAP_PATH |
 
 ## Node
 
@@ -134,6 +148,26 @@
 | BaseUrl | NGINX_UI_OPENAI_BASE_URL |
 | Proxy   | NGINX_UI_OPENAI_PROXY    |
 | Token   | NGINX_UI_OPENAI_TOKEN    |
+
+## Plugin
+
+| 配置 | 环境变量 |
+|---|---|
+| [Enabled](./config-plugin.md#enabled) | NGINX_UI_PLUGIN_ENABLED |
+| [Dir](./config-plugin.md#dir) | NGINX_UI_PLUGIN_DIR |
+| [BundledDir](./config-plugin.md#bundleddir) | NGINX_UI_PLUGIN_BUNDLED_DIR |
+| [DefaultSyncPolicy](./config-plugin.md#defaultsyncpolicy) | NGINX_UI_PLUGIN_DEFAULT_SYNC_POLICY |
+| [MarketplaceEnabled](./config-plugin.md#marketplaceenabled) | NGINX_UI_PLUGIN_MARKETPLACE_ENABLED |
+| [MarketplaceSources](./config-plugin.md#marketplacesources) | NGINX_UI_PLUGIN_MARKETPLACE_SOURCES |
+| [TrustedPublicKeys](./config-plugin.md#trustedpublickeys) | NGINX_UI_PLUGIN_TRUSTED_PUBLIC_KEYS |
+| [AllowCommunityPlugins](./config-plugin.md#allowcommunityplugins) | NGINX_UI_PLUGIN_ALLOW_COMMUNITY_PLUGINS |
+| [AllowUploads](./config-plugin.md#allowuploads) | NGINX_UI_PLUGIN_ALLOW_UPLOADS |
+| [AutoUpdate](./config-plugin.md#autoupdate) | NGINX_UI_PLUGIN_AUTO_UPDATE |
+| [AllowInsecureDownloadURL](./config-plugin.md#allowinsecuredownloadurl) | NGINX_UI_PLUGIN_ALLOW_INSECURE_DOWNLOAD_URL |
+| [DeveloperMode](./config-plugin.md#developermode) | NGINX_UI_PLUGIN_DEVELOPER_MODE |
+| [MemoryLimitMB](./config-plugin.md#memorylimitmb) | NGINX_UI_PLUGIN_MEMORY_LIMIT_MB |
+| [CPUPercent](./config-plugin.md#cpupercent) | NGINX_UI_PLUGIN_CPU_PERCENT |
+| [CgroupRoot](./config-plugin.md#cgrouproot) | NGINX_UI_PLUGIN_CGROUP_ROOT |
 
 ## Terminal
 
@@ -155,3 +189,32 @@
 
 - NGINX_UI_PREDEFINED_USER_NAME
 - NGINX_UI_PREDEFINED_USER_PASSWORD
+
+新安装的实例（尚未使用过的数据库）在首次启动创建该用户时，Nginx UI 会同时开启“对所有用户强制启用 MFA”，
+首次登录时需要先绑定第二因素。设置 `NGINX_UI_AUTH_MFA_REQUIRED=false` 可以关闭。之后的启动以及已有数据库不会修改该设置。
+
+## 通过 SSH 控制宿主机
+
+::: info
+这些变量用于 Nginx UI 在 Docker 容器中通过 SSH 控制宿主机上原生安装的 nginx 服务。
+:::
+
+| 变量 | 描述 |
+|---|---|
+| `NGINX_UI_NGINX_HOST_MODE` | 设置为 `ssh` 以启用宿主机 SSH 控制 |
+| `NGINX_UI_NGINX_HOST_ACCESS_MODE` | `sftp` 或 `mounted`。SSH 模式下必填：容器通过 SFTP 还是通过 bind mount 访问宿主机 nginx 文件 |
+| `NGINX_UI_NGINX_HOST_KEY_SOURCE` | `generated`（默认）、`existing` 或 `provided`：SSH 私钥的来源 |
+| `NGINX_UI_NGINX_HOST_ADDRESS` | 远程 `host:port`，例如 `host.docker.internal:22` |
+| `NGINX_UI_NGINX_HOST_USER` | 宿主机上的 SSH 用户 |
+| `NGINX_UI_NGINX_HOST_PRIVATE_KEY_PATH` | 容器内的私钥路径 |
+| `NGINX_UI_NGINX_HOST_KNOWN_HOSTS_PATH` | 容器内的 known_hosts 允许列表路径 |
+| `NGINX_UI_NGINX_HOST_SUDO_PREFIX` | 默认为 `sudo -n` |
+| `NGINX_UI_NGINX_HOST_SERVICE_MANAGER` | `systemd`（默认）或 `launchd` |
+| `NGINX_UI_NGINX_HOST_SYSTEMD_UNIT_NAME` | 默认为 `nginx.service` |
+| `NGINX_UI_NGINX_HOST_SYSTEMCTL_PATH` | 宿主机上 systemctl 的绝对路径 |
+| `NGINX_UI_NGINX_HOST_LAUNCHD_SERVICE` | launchd 标签，默认为 `homebrew.mxcl.nginx` |
+| `NGINX_UI_NGINX_HOST_LAUNCHCTL_PATH` | launchctl 的绝对路径，默认为 `/bin/launchctl` |
+| `NGINX_UI_NGINX_HOST_CONFIG_DIR` | 宿主机侧的 nginx 配置目录 |
+| `NGINX_UI_NGINX_HOST_LOG_DIR` | 宿主机侧的 nginx 日志目录 |
+| `NGINX_UI_NGINX_SBIN_PATH` | SSH 模式下可选：宿主机上 nginx 可执行文件的绝对路径。留空时，Nginx UI 会解析服务管理器的默认值（systemd 为 `/usr/sbin/nginx`，launchd 为 `/opt/homebrew/opt/nginx/bin/nginx`）。生成的 sudoers 允许列表会精确匹配解析后的路径 |
+| `NGINX_UI_DISABLE_BUNDLED_NGINX` | 设置为 `true` 以禁用容器内置的 nginx（SSH 模式下必需） |

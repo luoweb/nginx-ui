@@ -1,14 +1,18 @@
 <script setup lang="ts">
-import { theme } from 'ant-design-vue'
-import en_US from 'ant-design-vue/es/locale/en_US'
-import zh_CN from 'ant-design-vue/es/locale/zh_CN'
-import zh_TW from 'ant-design-vue/es/locale/zh_TW'
+import { theme } from 'antdv-next'
+import en_US from 'antdv-next/locale/en_US'
+import zh_CN from 'antdv-next/locale/zh_CN'
+import zh_TW from 'antdv-next/locale/zh_TW'
 import loadTranslations from '@/api/translations'
 import AppProvider from '@/components/AppProvider'
+import { isNodeSwitching } from '@/composables/useNodeSwitch'
+import { useSessionExpiry } from '@/composables/useSessionExpiry'
 import gettext from '@/gettext'
 import { useSettingsStore } from '@/pinia'
 
 const route = useRoute()
+
+useSessionExpiry()
 
 const media = window.matchMedia('(prefers-color-scheme: dark)')
 
@@ -58,18 +62,23 @@ loadTranslations(route)
       algorithm: is_theme_dark ? theme.darkAlgorithm : theme.defaultAlgorithm,
     }"
     :locale="lang"
-    :auto-insert-space-in-button="false"
+    :button="{ autoInsertSpace: false }"
   >
     <AApp>
       <AppProvider>
-        <RouterView />
+        <!-- Keyed by node: switching nodes remounts the whole layout, so every
+             page, socket and store subscriber starts over against the new node.
+             It stays unmounted until the switch reaches its landing page. -->
+        <RouterView v-slot="{ Component }">
+          <component :is="Component" v-if="!isNodeSwitching" :key="settings.node.id" />
+        </RouterView>
       </AppProvider>
     </AApp>
   </AConfigProvider>
 </template>
 
 <style lang="less">
-@import "ant-design-vue/dist/reset.css";
+@import "antdv-next/dist/reset.css";
 
 .dark {
   h1, h2, h3, h4, h5, h6, p, div {
@@ -77,9 +86,7 @@ loadTranslations(route)
   }
 
   .ant-checkbox-indeterminate {
-    .ant-checkbox-inner {
-      background-color: transparent !important;
-    }
+    background-color: transparent !important;
   }
 
   .ant-layout-header {
@@ -167,6 +174,21 @@ loadTranslations(route)
 .ant-layout-sider {
   .ant-menu {
     border-inline-end: none !important;
+  }
+}
+
+// antdv-next 1.6.0 sets the select text colour again in each variant rule
+// (`.ant-select.ant-select-outlined`, 0-2-0), which beats its own
+// `.ant-select-disabled` (0-1-0), so a disabled select keeps full-contrast
+// text. antd 6 sets no colour there. The repeated class outranks the variant
+// rule. The select and its content are divs, so both colours are set here
+// too, or `.dark div` above paints them over.
+.ant-select.ant-select.ant-select-disabled {
+  --ant-select-color: var(--ant-color-text-disabled);
+  color: var(--ant-select-color);
+
+  .ant-select-content {
+    color: inherit;
   }
 }
 

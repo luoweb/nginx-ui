@@ -1,18 +1,48 @@
 <script setup lang="ts">
+import type { SelectProps } from 'antdv-next'
 import type { Ref } from 'vue'
 import type { ReleaseInfo } from '@/api/upgrade'
 import dayjs from 'dayjs'
 
 import { marked } from 'marked'
 import upgrade from '@/api/upgrade'
-import { useWebSocket } from '@/lib/websocket'
+import { TwoFACancelledError } from '@/components/TwoFA/use2FAModal'
+import { useUpgrade } from '@/composables/useUpgrade'
 import version from '@/version.json'
 
 const route = useRoute()
+const upgrader = useUpgrade()
+const upgrading = ref(false)
 const data = ref<ReleaseInfo>({} as ReleaseInfo)
 const lastCheck = ref('')
 const loading = ref(false)
-const channel = ref('stable')
+const availableChannels = ['stable', 'prerelease', 'dev'] as const
+
+type UpgradeChannel = typeof availableChannels[number]
+
+function normalizeChannel(value: unknown): UpgradeChannel {
+  if (typeof value === 'string' && availableChannels.includes(value as UpgradeChannel))
+    return value as UpgradeChannel
+
+  return 'stable'
+}
+
+const channel = ref<UpgradeChannel>('stable')
+
+const channelOptions = computed<SelectProps['options']>(() => [
+  {
+    label: $gettext('Stable'),
+    value: 'stable',
+  },
+  {
+    label: $gettext('Pre-release'),
+    value: 'prerelease',
+  },
+  {
+    label: $gettext('Dev'),
+    value: 'dev',
+  },
+])
 
 const progressStrokeColor = {
   from: '#108ee9',
@@ -42,12 +72,58 @@ function getLatestRelease() {
   })
 }
 
-getLatestRelease()
+const channelInitialized = ref(false)
 
-watch(channel, getLatestRelease)
+watch(channel, () => {
+  if (!channelInitialized.value)
+    return
+
+  getLatestRelease()
+})
+
+async function initUpgradeChannel() {
+  try {
+    const resp = await upgrade.get_channel()
+    channel.value = normalizeChannel(resp?.channel)
+  }
+  finally {
+    channelInitialized.value = true
+    getLatestRelease()
+  }
+}
+
+initUpgradeChannel()
 
 const isLatestVer = computed(() => {
   return data.value.name === `v${version.version}`
+})
+
+const runtimeShortSha = computed(() => {
+  return data.value?.cur_version?.short_hash?.slice(0, 7) || ''
+})
+
+const releaseShortSha = computed(() => {
+  if (!data.value?.name?.startsWith('sha-'))
+    return ''
+
+  return data.value.name.slice(4, 11)
+})
+
+const isCurrentDevBuild = computed(() => {
+  if (channel.value !== 'dev')
+    return false
+
+  if (!runtimeShortSha.value || !releaseShortSha.value)
+    return false
+
+  return runtimeShortSha.value.toLowerCase() === releaseShortSha.value.toLowerCase()
+})
+
+const isCurrentChannelLatest = computed(() => {
+  if (channel.value === 'dev')
+    return isCurrentDevBuild.value
+
+  return isLatestVer.value
 })
 
 const logContainer = useTemplateRef('logContainer')
@@ -71,84 +147,61 @@ const testCommitAndRestart = computed(() => {
 })
 
 async function performUpgrade() {
-  progressStatus.value = 'active'
-  modalClosable.value = false
-  modalVisible.value = true
-  progressPercent.value = 0
-  logContainer.value!.innerHTML = ''
+  if (upgrading.value)
+    return
+  upgrading.value = true
 
-  log($gettext('Upgrading Nginx UI, please wait...'))
+  try {
+    const secureSessionId = await upgrader.authorize()
+    await upgrade.save_channel(channel.value).catch(() => null)
 
-  const { ws } = useWebSocket('/api/upgrade/perform', false)
-  const socket = ws.value!
+    progressStatus.value = 'active'
+    modalClosable.value = false
+    modalVisible.value = true
+    progressPercent.value = 0
+    logContainer.value!.innerHTML = ''
+    log($gettext('Upgrading Nginx UI, please wait...'))
 
-  let last = 0
-
-  socket.onopen = () => {
-    socket.send(JSON.stringify({
-      dry_run: dryRun.value,
-      channel: channel.value,
-      test_commit_and_restart: testCommitAndRestart.value,
-    }))
-  }
-
-  let isFailed = false
-
-  socket.onmessage = async m => {
-    const r = JSON.parse(m.data)
-    if (r.message)
-      log(r.message)
-    switch (r.status) {
-      case 'info':
-        progressPercent.value += 10
-        break
-      case 'progress':
-        progressPercent.value += (r.progress - last) / 2
-        last = r.progress
-        break
-      case 'error':
-        progressStatus.value = 'exception'
-        modalClosable.value = true
-        isFailed = true
-        break
-      default:
-        modalClosable.value = true
-        break
+    await upgrader.perform({
+      secureSessionId,
+      control: {
+        dry_run: dryRun.value,
+        channel: channel.value,
+        test_commit_and_restart: testCommitAndRestart.value,
+      },
+      target: data.value.tag_name || data.value.name,
+      onLog: log,
+      onProgress: progress => { progressPercent.value = progress },
+    })
+    progressStatus.value = 'success'
+    if (dryRun.value) {
+      log($gettext('Dry run completed. No changes were made.'))
+    }
+    else {
+      log($gettext('Upgraded successfully'))
+      location.reload()
     }
   }
-
-  socket.onerror = () => {
-    isFailed = true
-    progressStatus.value = 'exception'
-    modalClosable.value = true
-  }
-
-  socket.onclose = async () => {
-    if (isFailed)
+  catch (error) {
+    if (error instanceof TwoFACancelledError || (error instanceof DOMException && error.name === 'AbortError'))
       return
-
-    const t = setInterval(() => {
-      const interval = data.value.in_docker ? 10000 : 1000
-      upgrade.current_version().then(() => {
-        clearInterval(t)
-        setTimeout(() => {
-          progressStatus.value = 'success'
-          progressPercent.value = 100
-          modalClosable.value = true
-          log('Upgraded successfully')
-          setTimeout(() => {
-            location.reload()
-          }, 1000)
-        }, interval)
-      })
-    }, 5000)
+    if (!modalVisible.value)
+      throw error
+    progressStatus.value = 'exception'
+    log(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+  finally {
+    modalClosable.value = true
+    upgrading.value = false
   }
 }
 
 const performUpgradeBtnText = computed(() => {
-  if (channel.value === 'dev')
+  if (channel.value === 'dev' && !isCurrentDevBuild.value)
     return $gettext('Install')
-  else if (isLatestVer.value)
+  else if (isCurrentChannelLatest.value)
     return $gettext('Reinstall')
   else
     return $gettext('Upgrade')
@@ -180,13 +233,12 @@ const performUpgradeBtnText = computed(() => {
       <p>{{ $gettext('You can check Nginx UI upgrade at this page.') }}</p>
       <h3>
         {{ $gettext('Current Version') }}: v{{ version.version }}
-        <span v-if="data?.cur_version?.short_hash" class="short-hash">({{ data?.cur_version?.short_hash }})</span>
+        <span v-if="runtimeShortSha" class="short-hash">({{ runtimeShortSha }})</span>
       </h3>
       <template v-if="getReleaseError">
         <AAlert
           type="error"
-          :title="$gettext('Get release information error')"
-          :message="getReleaseError"
+          :title="getReleaseError"
           banner
         />
       </template>
@@ -199,42 +251,37 @@ const performUpgradeBtnText = computed(() => {
           <AButton
             type="link"
             :loading="loading"
+            :disabled="upgrading"
             @click="getLatestRelease"
           >
             {{ $gettext('Check again') }}
           </AButton>
         </p>
         <AFormItem :label="$gettext('Channel')">
-          <ASelect v-model:value="channel">
-            <ASelectOption key="stable">
-              {{ $gettext('Stable') }}
-            </ASelectOption>
-            <ASelectOption key="prerelease">
-              {{ $gettext('Pre-release') }}
-            </ASelectOption>
-            <ASelectOption key="dev">
-              {{ $gettext('Dev') }}
-            </ASelectOption>
-          </ASelect>
+          <ASelect
+            v-model:value="channel"
+            :options="channelOptions"
+            :disabled="upgrading"
+          />
         </AFormItem>
         <template v-if="!loading">
           <AAlert
-            v-if="isLatestVer && channel !== 'dev'"
+            v-if="isCurrentChannelLatest"
             type="success"
-            :message="$gettext('You are using the latest version')"
+            :title="$gettext('You are using the latest version')"
             banner
           />
           <AAlert
             v-else
             type="info"
-            :message="$gettext('New version released')"
+            :title="$gettext('New version released')"
             banner
           />
           <template v-if="dryRun">
             <br>
             <AAlert
               type="info"
-              :message="$gettext('Dry run mode enabled')"
+              :title="$gettext('Dry run mode enabled')"
               banner
             />
           </template>
@@ -243,6 +290,7 @@ const performUpgradeBtnText = computed(() => {
               <AButton
                 type="primary"
                 ghost
+                :loading="upgrading"
                 @click="performUpgrade"
               >
                 {{ performUpgradeBtnText }}

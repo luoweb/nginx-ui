@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import { HistoryOutlined } from '@ant-design/icons-vue'
+import { HistoryOutlined, ThunderboltOutlined } from '@antdv-next/icons'
+import { AccessControlCard, LocationAccessSelect, LocationAccessTag, useAccessControlStore } from '@/components/AccessControl'
 import CodeEditor from '@/components/CodeEditor/CodeEditor.vue'
 import ConfigHistory from '@/components/ConfigHistory'
 import FooterToolBar from '@/components/FooterToolbar'
 import InspectConfig from '@/components/InspectConfig'
 import NgxConfigEditor from '@/components/NgxConfigEditor'
+import { siteUpstreamContextKey } from '@/components/NgxConfigEditor/siteUpstreamContext'
 import UpstreamCards from '@/components/UpstreamCards/UpstreamCards.vue'
 import { ConfigStatus } from '@/constants'
+import ManagedSiteAlert from '@/views/site/components/ManagedSiteAlert.vue'
 import Cert from '@/views/site/site_edit/components/Cert'
 import EnableTLS from '@/views/site/site_edit/components/EnableTLS'
+import EditorHTTPSCard from '@/views/site/site_edit/components/HTTPS/EditorHTTPSCard.vue'
+import { extractSiteDomains, hasTLSServer, sameStringList } from '@/views/site/site_edit/components/HTTPS/siteHTTPSState'
+import QuickSetupModal from '@/views/site/site_edit/components/QuickSetupModal.vue'
 import { useSiteEditorStore } from './store'
 
 const { message } = App.useApp()
@@ -31,11 +37,59 @@ const {
   curSupportSSL,
   dnsLinked,
   linkedDNSName,
+  ngxConfig,
+  forceManaged,
+  isManagedLocked,
 } = storeToRefs(editorStore)
+
+// A site without any TLS server gets the HTTPS onboarding card; TLS servers
+// are handled per server tab by the Cert component.
+const showHTTPSOnboarding = computed(() => {
+  const status = data.value.status
+  return (status === ConfigStatus.Enabled || status === ConfigStatus.Maintenance)
+    && (ngxConfig.value.servers?.length ?? 0) > 0
+    && !hasTLSServer(ngxConfig.value)
+})
+
+// Keep the same array while the names are unchanged so the card does not
+// reset domains the operator added.
+const siteDomains = computed<string[]>(previous => {
+  const next = extractSiteDomains(ngxConfig.value)
+  return previous && sameStringList(previous, next)
+    ? previous
+    : next
+})
+
+const httpsCardWrapper = useTemplateRef('httpsCardWrapper')
+
+// Quick setup saved the site without its pending TLS server; bring the card
+// that finishes HTTPS into view once it renders.
+async function focusHTTPSCard() {
+  await nextTick()
+  httpsCardWrapper.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function onHTTPSEnabled() {
+  // The backend rewrote the site file; reload config and certificate info.
+  editorStore.init(name.value)
+}
 
 // Provide DNS link status to child components
 provide('dnsLinked', dnsLinked)
 provide('linkedDNSName', linkedDNSName)
+
+// Lets the Upstream section turn one of this site's upstream blocks into a
+// shared group; that rewrites the site file, so the editor saves or drops its
+// changes first and reloads the file afterwards.
+provide(siteUpstreamContextKey, {
+  siteName: name,
+  hasUnsavedChanges: () => editorStore.hasUnsavedChanges(),
+  async save() {
+    await editorStore.save()
+    message.success($gettext('Saved successfully'))
+  },
+  reload: () => editorStore.init(name.value),
+})
 
 // Get upstream targets from backend API data
 const upstreamTargets = computed(() => {
@@ -44,12 +98,25 @@ const upstreamTargets = computed(() => {
 
 const showHistory = ref(false)
 
+const quickSetupOpen = ref(false)
+
 // Use Vue 3.4+ useTemplateRef for InspectConfig component
 const inspectConfigRef = useTemplateRef<InstanceType<typeof InspectConfig>>('inspectConfig')
 
-onMounted(() => {
-  editorStore.init(name.value)
-})
+// The access control card, the location selects and the right panel read the
+// access state of the open site from this store.
+const accessControl = useAccessControlStore()
+watch(advanceMode, value => {
+  accessControl.advanced = value
+}, { immediate: true })
+onMounted(() => accessControl.activate())
+onBeforeUnmount(() => accessControl.deactivate())
+
+// Vue Router can reuse this component when only the site name changes, so reload
+// on the route parameter instead of on mount alone.
+watch(name, value => {
+  editorStore.init(value)
+}, { immediate: true })
 
 async function save() {
   try {
@@ -65,7 +132,14 @@ async function save() {
 </script>
 
 <template>
-  <ACard class="site-edit-container" :bordered="false">
+  <!-- The body style goes through the semantic prop: a :deep(.ant-card-body)
+       rule would also strip the padding of every card nested in the editor,
+       such as the HTTPS card. -->
+  <ACard
+    class="site-edit-container overflow-hidden"
+    variant="borderless"
+    :styles="{ body: { maxHeight: '100%', overflowY: 'scroll', padding: 0 } }"
+  >
     <template #title>
       <span style="margin-right: 10px">{{ $gettext('Edit %{n}', { n: name }) }}</span>
       <ATag
@@ -99,6 +173,16 @@ async function save() {
           </template>
           {{ $gettext('History') }}
         </AButton>
+        <AButton
+          type="link"
+          :disabled="isManagedLocked"
+          @click="quickSetupOpen = true"
+        >
+          <template #icon>
+            <ThunderboltOutlined />
+          </template>
+          {{ $gettext('Quick Setup') }}
+        </AButton>
         <div class="mode-switch">
           <div class="switch">
             <ASwitch
@@ -126,6 +210,12 @@ async function save() {
       :namespace-id="data.namespace_id"
     />
 
+    <ManagedSiteAlert
+      v-model:force="forceManaged"
+      :managed-by="data.managed_by"
+      banner
+    />
+
     <div class="card-body">
       <Transition name="slide-fade">
         <div
@@ -138,7 +228,7 @@ async function save() {
           >
             <AAlert
               banner
-              :message="$gettext('Nginx Configuration Parse Error')"
+              :title="$gettext('Nginx Configuration Parse Error')"
               :description="parseErrorMessage"
               type="error"
               show-icon
@@ -157,7 +247,17 @@ async function save() {
           key="basic"
           class="domain-edit-container"
         >
-          <EnableTLS />
+          <!-- One entry point for a site without TLS: the HTTPS card, which
+               also covers using an existing certificate. -->
+          <div v-if="showHTTPSOnboarding" ref="httpsCardWrapper" class="mb-4 px-6">
+            <EditorHTTPSCard
+              compact
+              collapsible
+              :domains="siteDomains"
+              @success="onHTTPSEnabled"
+            />
+          </div>
+          <EnableTLS v-else />
 
           <!-- Upstream Cards Display -->
           <UpstreamCards
@@ -177,6 +277,13 @@ async function save() {
                 :config-name="name"
                 :cert-info="certInfoMap?.[tabIdx]"
               />
+              <AccessControlCard :server-idx="tabIdx" />
+            </template>
+            <template #location-label="{ serverIdx, locationIdx }">
+              <LocationAccessTag :server-idx="serverIdx" :location-idx="locationIdx" />
+            </template>
+            <template #location-form="{ serverIdx, locationIdx }">
+              <LocationAccessSelect :server-idx="serverIdx" :location-idx="locationIdx" />
             </template>
           </NgxConfigEditor>
         </div>
@@ -191,6 +298,7 @@ async function save() {
         <AButton
           type="primary"
           :loading="saving"
+          :disabled="isManagedLocked"
           @click="save"
         >
           {{ $gettext('Save') }}
@@ -202,6 +310,11 @@ async function save() {
       v-model:visible="showHistory"
       v-model:current-content="configText"
       :filepath="filepath"
+    />
+
+    <QuickSetupModal
+      v-model:open="quickSetupOpen"
+      @https-pending="focusHTTPSCard"
     />
   </ACard>
 </template>
@@ -225,11 +338,6 @@ async function save() {
 
 .site-edit-container {
   height: 100%;
-  :deep(.ant-card-body) {
-    max-height: 100%;
-    overflow-y: scroll;
-    padding: 0;
-  }
 }
 
 .domain-edit-container {

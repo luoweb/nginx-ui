@@ -3,9 +3,9 @@ package user
 import (
 	"math/rand/v2"
 	"net/http"
-	"sync"
 	"time"
 
+	"github.com/0xJacky/Nginx-UI/internal/event"
 	"github.com/0xJacky/Nginx-UI/internal/middleware"
 	"github.com/0xJacky/Nginx-UI/internal/user"
 	"github.com/0xJacky/Nginx-UI/query"
@@ -15,7 +15,12 @@ import (
 	"github.com/uozi-tech/cosy/logger"
 )
 
-var mutex = &sync.Mutex{}
+// loginFailureDelay is how long a failed password login waits before it
+// answers. It slows down the client that failed, and runs after the client's
+// login lock is released so no other request waits for it.
+var loginFailureDelay = func() time.Duration {
+	return time.Duration(rand.IntN(10)) * time.Second
+}
 
 type LoginUser struct {
 	Name         string `json:"name" binding:"required,max=255"`
@@ -25,10 +30,11 @@ type LoginUser struct {
 }
 
 const (
-	ErrMaxAttempts = 4291
-	Enabled2FA     = 199
-	Error2FACode   = 4034
-	LoginSuccess   = 200
+	ErrMaxAttempts  = 4291
+	PasskeyRequired = 198
+	Enabled2FA      = 199
+	Error2FACode    = 4034
+	LoginSuccess    = 200
 )
 
 type LoginResponse struct {
@@ -36,26 +42,41 @@ type LoginResponse struct {
 	Error   string `json:"error,omitempty"`
 	Code    int    `json:"code"`
 	*user.AccessTokenPayload
-	SecureSessionID string `json:"secure_session_id,omitempty"`
+	SecureSessionID  string `json:"secure_session_id,omitempty"`
+	SecureSessionTTL int    `json:"secure_session_ttl,omitempty"`
+	PreAuthID        string `json:"pre_auth_id,omitempty"`
+	Options          any    `json:"options,omitempty"`
+	MFAStage         string `json:"mfa_stage,omitempty"`
 }
 
-func Login(c *gin.Context) {
-	// make sure that only one request is processed at a time
-	mutex.Lock()
-	defer mutex.Unlock()
-	// check if the ip is banned
-	clientIP := c.ClientIP()
+// loginClientBanned reports whether clientIP has used up its login attempts
+// in the current ban window.
+// A failed lookup is logged and treated as not banned, as before: refusing
+// would turn a busy database into refused logins for everyone.
+func loginClientBanned(clientIP string) bool {
 	b := query.BanIP
-	banIP, _ := b.Where(b.IP.Eq(clientIP),
+	banIP, err := b.Where(b.IP.Eq(clientIP),
 		b.ExpiredAt.Gte(time.Now().Unix()),
 		b.Attempts.Gte(settings.AuthSettings.MaxAttempts),
 	).Count()
+	if err != nil {
+		logger.Error("[User Login] ban lookup:", err)
+	}
+	return banIP > 0
+}
 
-	if banIP > 0 {
-		c.JSON(http.StatusTooManyRequests, LoginResponse{
-			Message: "Max attempts",
-			Code:    ErrMaxAttempts,
-		})
+func respondMaxAttempts(c *gin.Context) {
+	c.JSON(http.StatusTooManyRequests, LoginResponse{
+		Message: "Max attempts",
+		Code:    ErrMaxAttempts,
+	})
+}
+
+func Login(c *gin.Context) {
+	clientIP := c.ClientIP()
+	// Refuse a banned client before it waits for any lock.
+	if loginClientBanned(clientIP) {
+		respondMaxAttempts(c)
 		return
 	}
 
@@ -65,19 +86,38 @@ func Login(c *gin.Context) {
 		return
 	}
 
+	// Check the ban again under the client's lock, so the check, the
+	// credential verification and the recorded failure act as one step for
+	// this client. Other clients use their own locks and never wait here.
+	unlock := loginClientLocks.lock(clientIP)
+	defer unlock()
+	if loginClientBanned(clientIP) {
+		respondMaxAttempts(c)
+		return
+	}
+
 	u, err := user.Login(json.Name, json.Password)
 	if err != nil {
 		user.BanIP(clientIP)
-		random := time.Duration(rand.Int() % 10)
-		time.Sleep(random * time.Second)
+		event.PublishAuthLoginFailed(json.Name, clientIP)
+		// The failure is recorded; release the lock before the delay.
+		unlock()
+		time.Sleep(loginFailureDelay())
 		cosy.ErrHandler(c, err)
 		return
 	}
 
+	if u.MFAPending || json.OTP == "" && json.RecoveryCode == "" {
+		if beginRequiredMFA(c, u, user.LoginProofPassword) {
+			return
+		}
+	}
 	// Check if the user enables 2FA
 	var secureSessionID string
+	var secureSessionTTL int
 
-	if u.EnabledOTP() {
+	loginProof := user.LoginProofPassword
+	if u.EnabledOTP() || (u.RecoveryCodeGenerated() && json.RecoveryCode != "") {
 		if json.OTP == "" && json.RecoveryCode == "" {
 			c.JSON(http.StatusOK, LoginResponse{
 				Message: "The user has enabled 2FA",
@@ -89,18 +129,35 @@ func Login(c *gin.Context) {
 
 		if _, err = user.VerifyOTP(u, json.OTP, json.RecoveryCode); err != nil {
 			cosy.ErrHandler(c, err)
-			user.BanIP(clientIP)
+			// A locked database never got to check the code, or found it
+			// valid before the write failed, so it is not a failed guess.
+			if !user.IsDatabaseLocked(err) {
+				user.BanIP(clientIP)
+				event.PublishAuthLoginFailed(u.Name, clientIP)
+			}
 			return
 		}
 
-		secureSessionID = user.SetSecureSessionID(u.ID)
+		secureSessionID = user.SetSecureSessionID(u.ID, u.MFAVersion)
+		secureSessionTTL = int(user.SecureSessionDuration().Seconds())
+		loginProof = user.LoginProofOTP
+	} else {
+		enabledPasskey, passkeyErr := u.EnabledPasskey()
+		if passkeyErr != nil {
+			cosy.ErrHandler(c, passkeyErr)
+			return
+		}
+		if enabledPasskey {
+			beginPasskeyPreAuthentication(c, u)
+			return
+		}
 	}
 
 	// login success, clear banned record
-	_, _ = b.Where(b.IP.Eq(clientIP)).Delete()
+	user.ClearBanIP(clientIP)
 
 	logger.Info("[User Login]", u.Name)
-	accessToken, err := user.GenerateJWT(u)
+	accessToken, err := user.IssueLoginToken(u, loginProof)
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
@@ -113,13 +170,21 @@ func Login(c *gin.Context) {
 		Message:            "ok",
 		AccessTokenPayload: accessToken,
 		SecureSessionID:    secureSessionID,
+		SecureSessionTTL:   secureSessionTTL,
 	})
 }
 
 func Logout(c *gin.Context) {
-	token := c.GetHeader("Authorization")
-	if token != "" {
-		user.DeleteToken(token)
+	token := middleware.AuthorizationToken(c.GetHeader("Authorization"))
+	var err error
+	if len(token) <= 16 {
+		err = user.RevokeShortToken(token)
+	} else {
+		err = user.RevokeSessionToken(token)
+	}
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
 	}
 	c.JSON(http.StatusNoContent, nil)
 }

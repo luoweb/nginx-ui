@@ -2,22 +2,29 @@ package sites
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/0xJacky/Nginx-UI/api"
 	"github.com/0xJacky/Nginx-UI/internal/cert"
+	"github.com/0xJacky/Nginx-UI/internal/clustersync"
 	"github.com/0xJacky/Nginx-UI/internal/dns"
 	"github.com/0xJacky/Nginx-UI/internal/helper"
 	"github.com/0xJacky/Nginx-UI/internal/nginx"
 	"github.com/0xJacky/Nginx-UI/internal/site"
+	"github.com/0xJacky/Nginx-UI/internal/sitecheck"
 	"github.com/0xJacky/Nginx-UI/internal/upstream"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/query"
 	"github.com/gin-gonic/gin"
 	"github.com/uozi-tech/cosy"
 	"github.com/uozi-tech/cosy/logger"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -53,34 +60,107 @@ func buildProxyTargets(fileName string) []site.ProxyTarget {
 	return proxyTargets
 }
 
-// checkDNSRecordExists verifies if a linked DNS record still exists
-func checkDNSRecordExists(domainID int, recordID string) bool {
-	if domainID == 0 || recordID == "" {
-		return false
+// checkDNSRecordsExist verifies all linked records with a single provider request.
+func checkDNSRecordsExist(domainID int, records []model.SiteDNSRecord) []model.SiteDNSRecord {
+	checkedRecords := append([]model.SiteDNSRecord(nil), records...)
+	if domainID == 0 || len(checkedRecords) == 0 {
+		return checkedRecords
 	}
 
 	svc := dns.NewService()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	records, err := svc.ListRecords(ctx, uint64(domainID), dns.RecordListOptions{})
+	providerRecords, err := svc.ListRecords(ctx, uint64(domainID), dns.RecordListOptions{})
 	if err != nil {
 		logger.Warn("Failed to list DNS records:", err)
-		return false
+		return checkedRecords
 	}
 
-	// Check if recordID exists in the list
+	existingRecordIDs := make(map[string]struct{}, len(providerRecords))
+	for _, record := range providerRecords {
+		existingRecordIDs[record.ID] = struct{}{}
+	}
+	for i := range checkedRecords {
+		_, checkedRecords[i].Exists = existingRecordIDs[checkedRecords[i].ID]
+	}
+
+	return checkedRecords
+}
+
+func normalizeDNSRecords(records []model.SiteDNSRecord) []model.SiteDNSRecord {
+	normalizedRecords := make([]model.SiteDNSRecord, 0, len(records))
+	seenRecordIDs := make(map[string]struct{}, len(records))
 	for _, record := range records {
-		if record.ID == recordID {
-			return true
+		record.ID = strings.TrimSpace(record.ID)
+		if record.ID == "" {
+			continue
 		}
+		if _, exists := seenRecordIDs[record.ID]; exists {
+			continue
+		}
+		seenRecordIDs[record.ID] = struct{}{}
+		normalizedRecords = append(normalizedRecords, record)
+	}
+	return normalizedRecords
+}
+
+func getSiteDNSRecords(siteModel *model.Site) []model.SiteDNSRecord {
+	if len(siteModel.DNSRecords) > 0 {
+		return normalizeDNSRecords(siteModel.DNSRecords)
+	}
+	if siteModel.DNSRecordID == nil || *siteModel.DNSRecordID == "" {
+		return nil
 	}
 
-	return false
+	record := model.SiteDNSRecord{ID: *siteModel.DNSRecordID}
+	if siteModel.DNSRecordName != nil {
+		record.Name = *siteModel.DNSRecordName
+	}
+	if siteModel.DNSRecordType != nil {
+		record.Type = *siteModel.DNSRecordType
+	}
+	if siteModel.DNSRecordExists != nil {
+		record.Exists = *siteModel.DNSRecordExists
+	}
+	return []model.SiteDNSRecord{record}
+}
+
+func setSiteDNSRecords(siteModel *model.Site, domainID *int, records []model.SiteDNSRecord) {
+	records = normalizeDNSRecords(records)
+	if domainID == nil || len(records) == 0 {
+		siteModel.DNSRecords = nil
+		siteModel.DNSDomainID = nil
+		siteModel.DNSRecordID = nil
+		siteModel.DNSRecordName = nil
+		siteModel.DNSRecordType = nil
+		siteModel.DNSRecordExists = nil
+		return
+	}
+
+	siteModel.DNSRecords = records
+	siteModel.DNSDomainID = domainID
+	firstRecord := records[0]
+	siteModel.DNSRecordID = &firstRecord.ID
+	siteModel.DNSRecordName = &firstRecord.Name
+	siteModel.DNSRecordType = &firstRecord.Type
+	siteModel.DNSRecordExists = &firstRecord.Exists
+}
+
+func refreshSiteNavigationIfRunning() {
+	sitecheck.ReconcileSiteConfigSiteIDsIfDirty()
+
+	service := sitecheck.GetService()
+	if service != nil && service.IsRunning() {
+		service.RefreshSites()
+	}
 }
 
 func GetSite(c *gin.Context) {
 	name := helper.UnescapeURL(c.Param("name"))
+	if rejectInvalidSiteName(c, name) {
+		return
+	}
 
 	path, err := site.ResolveAvailablePath(name)
 	if err != nil {
@@ -88,7 +168,7 @@ func GetSite(c *gin.Context) {
 		return
 	}
 
-	file, err := os.Stat(path)
+	file, err := nginx.Stat(path)
 	if os.IsNotExist(err) {
 		c.JSON(http.StatusNotFound, gin.H{
 			"message": "file not found",
@@ -108,10 +188,11 @@ func GetSite(c *gin.Context) {
 		logger.Warn(err)
 	}
 
-	// Check DNS record existence if linked
-	if siteModel.DNSDomainID != nil && siteModel.DNSRecordID != nil {
-		exists := checkDNSRecordExists(*siteModel.DNSDomainID, *siteModel.DNSRecordID)
-		siteModel.DNSRecordExists = &exists
+	// Check all DNS record links and migrate legacy single-record links on read.
+	linkedRecords := getSiteDNSRecords(siteModel)
+	if siteModel.DNSDomainID != nil && len(linkedRecords) > 0 {
+		linkedRecords = checkDNSRecordsExist(*siteModel.DNSDomainID, linkedRecords)
+		setSiteDNSRecords(siteModel, siteModel.DNSDomainID, linkedRecords)
 		// Update in database
 		if err := query.Site.Save(siteModel); err != nil {
 			logger.Warn("Failed to update DNS record exists status:", err)
@@ -119,7 +200,7 @@ func GetSite(c *gin.Context) {
 	}
 
 	if siteModel.Advanced {
-		origContent, err := os.ReadFile(path)
+		origContent, err := nginx.ReadFile(path)
 		if err != nil {
 			cosy.ErrHandler(c, err)
 			return
@@ -174,93 +255,143 @@ func GetSite(c *gin.Context) {
 
 func SaveSite(c *gin.Context) {
 	name := helper.UnescapeURL(c.Param("name"))
+	if rejectInvalidSiteName(c, name) {
+		return
+	}
 
 	var json struct {
-		Content       string   `json:"content" binding:"required"`
-		NamespaceID   uint64   `json:"namespace_id"`
-		SyncNodeIDs   []uint64 `json:"sync_node_ids"`
-		Overwrite     bool     `json:"overwrite"`
-		PostAction    string   `json:"post_action"`
-		DNSDomainID   *int     `json:"dns_domain_id"`
-		DNSRecordID   *string  `json:"dns_record_id"`
-		DNSRecordName *string  `json:"dns_record_name"`
-		DNSRecordType *string  `json:"dns_record_type"`
+		Content       string                 `json:"content" binding:"required"`
+		NamespaceID   uint64                 `json:"namespace_id"`
+		Namespace     string                 `json:"namespace"`
+		SyncNodeIDs   []uint64               `json:"sync_node_ids"`
+		Overwrite     bool                   `json:"overwrite"`
+		PostAction    string                 `json:"post_action"`
+		DNSDomainID   *int                   `json:"dns_domain_id"`
+		DNSRecordID   *string                `json:"dns_record_id"`
+		DNSRecordName *string                `json:"dns_record_name"`
+		DNSRecordType *string                `json:"dns_record_type"`
+		DNSRecords    *[]model.SiteDNSRecord `json:"dns_records"`
+		Description   string                 `json:"description" binding:"max=500"`
+		// Force changes a site generated by an ingress anyway.
+		Force bool `json:"force"`
+		// AllowRestrictedDirectives asks to keep the restricted js_*, perl*
+		// and load_module statements in the content. It is honoured only for
+		// an interactive administrator with a verified two-factor session.
+		AllowRestrictedDirectives bool `json:"allow_restricted_directives"`
 	}
 
 	if !cosy.BindAndValid(c, &json) {
 		return
 	}
 
-	err := site.Save(name, json.Content, json.Overwrite, json.NamespaceID, json.SyncNodeIDs, json.PostAction)
-	if err != nil {
-		cosy.ErrHandler(c, err)
-		return
+	// A sync from another node identifies the namespace by name so both sides
+	// group the site the same way even though their ids differ.
+	namespaceID := json.NamespaceID
+	if json.Namespace != "" {
+		namespaceID = clustersync.ResolveNamespaceIDByName(json.Namespace)
 	}
 
-	// Update DNS link information after file is saved
+	// The path is resolved before the save so a rejection can name the file
+	// the restricted directives were found in, and reused for the DNS link
+	// update afterwards.
 	path, err := site.ResolveAvailablePath(name)
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
 	}
 
+	allowRestricted := api.AllowRestrictedDirectives(c, json.AllowRestrictedDirectives)
+
+	err = site.Save(c.Request.Context(), name, json.Content, json.Overwrite, namespaceID, json.SyncNodeIDs, json.PostAction,
+		site.Force(json.Force), site.AllowRestrictedDirectives(allowRestricted))
+	if err != nil {
+		if api.RespondRestrictedDirectiveError(c, path, json.Content, err) {
+			return
+		}
+		respondSiteError(c, err)
+		return
+	}
+
+	api.RecordRestrictedDirectiveSave(c, path, json.Content, allowRestricted)
+
 	s := query.Site
 	siteModel, err := s.Where(s.Path.Eq(path)).FirstOrCreate()
 	if err != nil {
 		logger.Warn("Failed to find or create site for DNS update:", err)
 	} else {
-		// Update DNS fields
-		siteModel.DNSDomainID = json.DNSDomainID
-		siteModel.DNSRecordID = json.DNSRecordID
-		siteModel.DNSRecordName = json.DNSRecordName
-		siteModel.DNSRecordType = json.DNSRecordType
-
-		// Check if record exists if DNS info is provided
-		if json.DNSDomainID != nil && json.DNSRecordID != nil {
-			exists := checkDNSRecordExists(*json.DNSDomainID, *json.DNSRecordID)
-			siteModel.DNSRecordExists = &exists
-		} else {
-			siteModel.DNSRecordExists = nil
+		siteModel.Description = strings.TrimSpace(json.Description)
+		var linkedRecords []model.SiteDNSRecord
+		if json.DNSRecords != nil {
+			linkedRecords = normalizeDNSRecords(*json.DNSRecords)
+		} else if json.DNSRecordID != nil {
+			legacyRecord := model.SiteDNSRecord{ID: *json.DNSRecordID}
+			if json.DNSRecordName != nil {
+				legacyRecord.Name = *json.DNSRecordName
+			}
+			if json.DNSRecordType != nil {
+				legacyRecord.Type = *json.DNSRecordType
+			}
+			linkedRecords = []model.SiteDNSRecord{legacyRecord}
 		}
+
+		if json.DNSDomainID != nil {
+			linkedRecords = checkDNSRecordsExist(*json.DNSDomainID, linkedRecords)
+		}
+		setSiteDNSRecords(siteModel, json.DNSDomainID, linkedRecords)
 
 		if err := s.Save(siteModel); err != nil {
 			logger.Warn("Failed to save DNS link information:", err)
 		}
 	}
 
+	refreshSiteNavigationIfRunning()
+
 	GetSite(c)
 }
 
 func RenameSite(c *gin.Context) {
 	oldName := helper.UnescapeURL(c.Param("name"))
+	if rejectInvalidSiteName(c, oldName) {
+		return
+	}
+
 	var json struct {
 		NewName string `json:"new_name"`
 	}
 	if !cosy.BindAndValid(c, &json) {
 		return
 	}
-
-	err := site.Rename(oldName, json.NewName)
-	if err != nil {
-		cosy.ErrHandler(c, err)
+	if rejectInvalidSiteName(c, json.NewName) {
 		return
 	}
+
+	err := site.Rename(c.Request.Context(), oldName, json.NewName, forceOption(c))
+	if err != nil {
+		respondSiteError(c, err)
+		return
+	}
+
+	refreshSiteNavigationIfRunning()
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ok",
 	})
 }
 
-func disableMaintenanceIfExists(name string) error {
+func disableMaintenanceIfExists(ctx context.Context, name string, opts ...site.MutateOption) error {
 	// Check if the site is in maintenance mode, if yes, disable maintenance mode first
-	maintenanceConfigPath, err := site.ResolveEnabledPath(name + site.MaintenanceSuffix)
+	maintenanceConfigPath, err := site.ResolveEnabledMaintenancePath(name)
 	if err != nil {
 		return err
 	}
 
-	if _, err := os.Stat(maintenanceConfigPath); err == nil {
+	maintenanceExists, err := nginx.Exists(maintenanceConfigPath)
+	if err != nil {
+		return err
+	}
+	if maintenanceExists {
 		// Site is in maintenance mode, disable it first
-		err := site.DisableMaintenance(name)
+		err := site.DisableMaintenance(ctx, name, opts...)
 		if err != nil {
 			return err
 		}
@@ -269,30 +400,44 @@ func disableMaintenanceIfExists(name string) error {
 	return nil
 }
 
-func enableSiteByName(name string) error {
-	if err := disableMaintenanceIfExists(name); err != nil {
+func enableSiteByName(ctx context.Context, name string, opts ...site.MutateOption) error {
+	if err := disableMaintenanceIfExists(ctx, name, opts...); err != nil {
 		return err
 	}
 
-	return site.Enable(name)
+	return site.Enable(ctx, name, opts...)
 }
 
-func disableSiteByName(name string) error {
-	if err := disableMaintenanceIfExists(name); err != nil {
+func disableSiteByName(ctx context.Context, name string, opts ...site.MutateOption) error {
+	if err := disableMaintenanceIfExists(ctx, name, opts...); err != nil {
 		return err
 	}
 
-	return site.Disable(name)
+	return site.Disable(ctx, name, opts...)
+}
+
+// enableMaintenanceByName switches a site to its maintenance config. It does
+// not disable the site first: EnableMaintenanceWithPayload swaps the two
+// configs in one tested step, so nginx never runs with neither of them (an
+// upstream the site defines may be used by other sites) and a failed switch
+// leaves the site enabled.
+func enableMaintenanceByName(ctx context.Context, name string, payload *site.MaintenancePayload, opts ...site.MutateOption) error {
+	return site.EnableMaintenanceWithPayload(ctx, name, payload, opts...)
 }
 
 func EnableSite(c *gin.Context) {
 	name := helper.UnescapeURL(c.Param("name"))
-
-	err := enableSiteByName(name)
-	if err != nil {
-		cosy.ErrHandler(c, err)
+	if rejectInvalidSiteName(c, name) {
 		return
 	}
+
+	err := enableSiteByName(c.Request.Context(), name, forceOption(c))
+	if err != nil {
+		respondSiteError(c, err)
+		return
+	}
+
+	refreshSiteNavigationIfRunning()
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ok",
@@ -301,12 +446,17 @@ func EnableSite(c *gin.Context) {
 
 func DisableSite(c *gin.Context) {
 	name := helper.UnescapeURL(c.Param("name"))
-
-	err := disableSiteByName(name)
-	if err != nil {
-		cosy.ErrHandler(c, err)
+	if rejectInvalidSiteName(c, name) {
 		return
 	}
+
+	err := disableSiteByName(c.Request.Context(), name, forceOption(c))
+	if err != nil {
+		respondSiteError(c, err)
+		return
+	}
+
+	refreshSiteNavigationIfRunning()
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ok",
@@ -323,12 +473,22 @@ func BatchEnableSites(c *gin.Context) {
 		return
 	}
 
+	force := forceOption(c)
+	if rejectManagedSites(c, json.Names, force) {
+		return
+	}
+
 	for _, name := range json.Names {
-		if err := enableSiteByName(name); err != nil {
-			cosy.ErrHandler(c, err)
+		if rejectInvalidSiteName(c, name) {
+			return
+		}
+		if err := enableSiteByName(c.Request.Context(), name, force); err != nil {
+			respondSiteError(c, err)
 			return
 		}
 	}
+
+	refreshSiteNavigationIfRunning()
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ok",
@@ -341,12 +501,65 @@ func BatchDisableSites(c *gin.Context) {
 		return
 	}
 
+	force := forceOption(c)
+	if rejectManagedSites(c, json.Names, force) {
+		return
+	}
+
 	for _, name := range json.Names {
-		if err := disableSiteByName(name); err != nil {
-			cosy.ErrHandler(c, err)
+		if rejectInvalidSiteName(c, name) {
+			return
+		}
+		if err := disableSiteByName(c.Request.Context(), name, force); err != nil {
+			respondSiteError(c, err)
 			return
 		}
 	}
+
+	refreshSiteNavigationIfRunning()
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "ok",
+	})
+}
+
+func BatchEnableMaintenanceSites(c *gin.Context) {
+	type batchEnableMaintenanceRequest struct {
+		Names                 []string `json:"names" binding:"required,min=1"`
+		StartTime             string   `json:"start_time"`
+		EndTime               string   `json:"end_time"`
+		Contact               string   `json:"contact"`
+		AdditionalInformation string   `json:"additioninfomation"`
+	}
+
+	var json batchEnableMaintenanceRequest
+	if !cosy.BindAndValid(c, &json) {
+		return
+	}
+
+	payload := &site.MaintenancePayload{
+		StartTime:           json.StartTime,
+		EndTime:             json.EndTime,
+		Contact:             json.Contact,
+		AdditionInformation: json.AdditionalInformation,
+	}
+
+	force := forceOption(c)
+	if rejectManagedSites(c, json.Names, force) {
+		return
+	}
+
+	for _, name := range json.Names {
+		if rejectInvalidSiteName(c, name) {
+			return
+		}
+		if err := enableMaintenanceByName(c.Request.Context(), name, payload, force); err != nil {
+			respondSiteError(c, err)
+			return
+		}
+	}
+
+	refreshSiteNavigationIfRunning()
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ok",
@@ -354,11 +567,18 @@ func BatchDisableSites(c *gin.Context) {
 }
 
 func DeleteSite(c *gin.Context) {
-	err := site.Delete(helper.UnescapeURL(c.Param("name")))
-	if err != nil {
-		cosy.ErrHandler(c, err)
+	name := helper.UnescapeURL(c.Param("name"))
+	if rejectInvalidSiteName(c, name) {
 		return
 	}
+
+	err := site.Delete(c.Request.Context(), name, forceOption(c))
+	if err != nil {
+		respondSiteError(c, err)
+		return
+	}
+
+	refreshSiteNavigationIfRunning()
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ok",
@@ -368,7 +588,7 @@ func DeleteSite(c *gin.Context) {
 func BatchUpdateSites(c *gin.Context) {
 	cosy.Core[model.Site](c).SetValidRules(gin.H{
 		"namespace_id": "required",
-	}).SetItemKey("path").
+	}).
 		BeforeExecuteHook(func(ctx *cosy.Ctx[model.Site]) {
 			effectedPath := make([]string, len(ctx.BatchEffectedIDs))
 			var sites []*model.Site
@@ -392,8 +612,39 @@ func BatchUpdateSites(c *gin.Context) {
 				ctx.AbortWithError(err)
 				return
 			}
-			ctx.BatchEffectedIDs = effectedPath
+
+			// The client picks sites by name, but cosy casts every batch id to
+			// the numeric primary key before building "WHERE <key> IN ?", so a
+			// path item key matches no row. Hand it the row ids instead.
+			rows, err := s.Select(s.ID).Where(s.Path.In(effectedPath...)).Find()
+			if err != nil {
+				ctx.AbortWithError(err)
+				return
+			}
+			ids := make([]string, len(rows))
+			for i, row := range rows {
+				ids[i] = strconv.FormatUint(row.ID, 10)
+			}
+			ctx.BatchEffectedIDs = ids
+
+			// The ingress controller sets the namespace of the sites it
+			// generates; moving one is refused unless forced.
+			if !isForced(c) {
+				managed, err := s.Select(s.ManagedBy).
+					Where(s.Path.In(effectedPath...), s.ManagedBy.Neq("")).First()
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					ctx.AbortWithError(err)
+					return
+				}
+				if managed != nil {
+					respondSiteError(c, site.ManagedError(managed.ManagedBy))
+					ctx.Abort()
+					return
+				}
+			}
 		}).BatchModify()
+
+	refreshSiteNavigationIfRunning()
 }
 
 func isInvalidSiteName(name string) bool {
@@ -401,37 +652,38 @@ func isInvalidSiteName(name string) bool {
 		strings.ContainsAny(name, `/\`) || strings.Contains(name, "..")
 }
 
+// rejectInvalidSiteName responds with 400 and reports whether name failed
+// validation, so callers can bail out before it reaches any path expression.
+func rejectInvalidSiteName(c *gin.Context, name string) bool {
+	if !isInvalidSiteName(name) {
+		return false
+	}
+	c.JSON(http.StatusBadRequest, gin.H{
+		"message": "invalid site name",
+	})
+	return true
+}
+
 func EnableMaintenanceSite(c *gin.Context) {
 	name := helper.UnescapeURL(c.Param("name"))
-	if isInvalidSiteName(name) {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"message": "invalid site name",
-		})
+	if rejectInvalidSiteName(c, name) {
 		return
 	}
 
-	// If site is already enabled, disable the normal site first
-	enabledConfigPath, err := site.ResolveEnabledPath(name)
-	if err != nil {
+	var req site.MaintenancePayload
+	err := c.ShouldBindJSON(&req)
+	if err != nil && !errors.Is(err, io.EOF) {
 		cosy.ErrHandler(c, err)
 		return
 	}
 
-	if _, err := os.Stat(enabledConfigPath); err == nil {
-		// Site is already enabled, disable normal site first
-		err := site.Disable(name)
-		if err != nil {
-			cosy.ErrHandler(c, err)
-			return
-		}
-	}
-
-	// Then enable maintenance mode
-	err = site.EnableMaintenance(name)
+	err = enableMaintenanceByName(c.Request.Context(), name, &req, forceOption(c))
 	if err != nil {
-		cosy.ErrHandler(c, err)
+		respondSiteError(c, err)
 		return
 	}
+
+	refreshSiteNavigationIfRunning()
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ok",

@@ -2,22 +2,20 @@ package config
 
 import (
 	"bytes"
-	"crypto/tls"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/0xJacky/Nginx-UI/internal/helper"
 	"github.com/0xJacky/Nginx-UI/internal/nginx"
+	"github.com/0xJacky/Nginx-UI/internal/nodeauth"
 	"github.com/0xJacky/Nginx-UI/internal/notification"
-	"github.com/0xJacky/Nginx-UI/internal/transport"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/query"
-	"github.com/0xJacky/Nginx-UI/settings"
 	"github.com/gin-gonic/gin"
+	"github.com/samber/lo"
 	"github.com/uozi-tech/cosy/logger"
 )
 
@@ -28,17 +26,42 @@ type SyncConfigPayload struct {
 	Overwrite bool   `json:"overwrite"`
 }
 
-func SyncToRemoteServer(c *model.Config) (err error) {
-	if c.Filepath == "" || len(c.SyncNodeIds) == 0 {
+// isReplicatedChange reports whether ctx carries a change another node
+// replicated here. The node where it was made already fanned it out, so it is
+// applied locally only; forwarding it again would loop between the nodes.
+func isReplicatedChange(ctx context.Context, path string) bool {
+	if !nodeauth.IsReplicated(ctx) {
+		return false
+	}
+	logger.Infof("Skipping config sync for a replicated change: path=%q", path)
+	return true
+}
+
+func SyncToRemoteServer(ctx context.Context, c *model.Config, userName string) (err error) {
+	return SyncToRemoteServerExcept(ctx, c, userName, nil)
+}
+
+// SyncToRemoteServerExcept replicates the file like SyncToRemoteServer but
+// leaves out the nodes in skipNodeIDs, which the caller updates another way.
+func SyncToRemoteServerExcept(ctx context.Context, c *model.Config, userName string, skipNodeIDs []uint64) (err error) {
+	if c == nil || c.Filepath == "" || isReplicatedChange(ctx, c.Filepath) {
+		return
+	}
+
+	// A file below a deployed directory inherits the directory targets, so the
+	// whole tree keeps replicating without configuring every file separately.
+	syncNodeIds, syncOverwrite := EffectiveSyncTargets(c)
+	syncNodeIds = lo.Without(syncNodeIds, skipNodeIDs...)
+	if len(syncNodeIds) == 0 {
 		return
 	}
 
 	nginxConfPath := nginx.GetConfPath()
-	if !helper.IsUnderDirectory(c.Filepath, nginxConfPath) {
+	if !nginx.IsUnderDirectory(c.Filepath, nginxConfPath) {
 		return e.NewWithParams(50006, ErrPathIsNotUnderTheNginxConfDir.Error(), c.Filepath, nginxConfPath)
 	}
 
-	configBytes, err := os.ReadFile(c.Filepath)
+	configBytes, err := nginx.ReadFile(c.Filepath)
 	if err != nil {
 		return
 	}
@@ -47,7 +70,7 @@ func SyncToRemoteServer(c *model.Config) (err error) {
 		Name:      c.Name,
 		BaseDir:   strings.ReplaceAll(filepath.Dir(c.Filepath), nginx.GetConfPath(), ""),
 		Content:   string(configBytes),
-		Overwrite: c.SyncOverwrite,
+		Overwrite: syncOverwrite,
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -55,10 +78,10 @@ func SyncToRemoteServer(c *model.Config) (err error) {
 	}
 
 	q := query.Node
-	nodes, _ := q.Where(q.ID.In(c.SyncNodeIds...), q.Enabled.Is(true)).Find()
+	nodes, _ := q.Where(q.ID.In(syncNodeIds...), q.Enabled.Is(true)).Find()
 	for _, node := range nodes {
 		go func() {
-			err := payload.deploy(node, c, payloadBytes)
+			err := payload.deploy(node, c, payloadBytes, userName)
 			if err != nil {
 				logger.Error(err)
 			}
@@ -68,17 +91,17 @@ func SyncToRemoteServer(c *model.Config) (err error) {
 	return
 }
 
-func SyncRenameOnRemoteServer(origPath, newPath string, syncNodeIds []uint64) (err error) {
-	if origPath == "" || newPath == "" || len(syncNodeIds) == 0 {
+func SyncRenameOnRemoteServer(ctx context.Context, origPath, newPath string, syncNodeIds []uint64) (err error) {
+	if origPath == "" || newPath == "" || len(syncNodeIds) == 0 || isReplicatedChange(ctx, origPath) {
 		return
 	}
 
 	nginxConfPath := nginx.GetConfPath()
-	if !helper.IsUnderDirectory(origPath, nginxConfPath) {
+	if !nginx.IsUnderDirectory(origPath, nginxConfPath) {
 		return e.NewWithParams(50006, ErrPathIsNotUnderTheNginxConfDir.Error(), origPath, nginxConfPath)
 	}
 
-	if !helper.IsUnderDirectory(newPath, nginxConfPath) {
+	if !nginx.IsUnderDirectory(newPath, nginxConfPath) {
 		return e.NewWithParams(50006, ErrPathIsNotUnderTheNginxConfDir.Error(), newPath, nginxConfPath)
 	}
 
@@ -105,16 +128,14 @@ type SyncNotificationPayload struct {
 	StatusCode int    `json:"status_code"`
 	ConfigName string `json:"config_name"`
 	NodeName   string `json:"node_name"`
+	UserName   string `json:"user_name,omitempty"`
 	Response   string `json:"response"`
 }
 
-func (p *SyncConfigPayload) deploy(node *model.Node, c *model.Config, payloadBytes []byte) (err error) {
-	t, err := transport.NewTransport()
+func (p *SyncConfigPayload) deploy(node *model.Node, c *model.Config, payloadBytes []byte, userName string) (err error) {
+	client, err := nodeauth.NewHTTPClient(node, 0)
 	if err != nil {
 		return
-	}
-	client := http.Client{
-		Transport: t,
 	}
 	url, err := node.GetUrl("/api/configs")
 	if err != nil {
@@ -124,7 +145,6 @@ func (p *SyncConfigPayload) deploy(node *model.Node, c *model.Config, payloadByt
 	if err != nil {
 		return
 	}
-	req.Header.Set("X-Node-Secret", node.Token)
 	resp, err := client.Do(req)
 	if err != nil {
 		return
@@ -140,17 +160,34 @@ func (p *SyncConfigPayload) deploy(node *model.Node, c *model.Config, payloadByt
 		StatusCode: resp.StatusCode,
 		ConfigName: c.Name,
 		NodeName:   node.Name,
+		UserName:   userName,
 		Response:   string(respBody),
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		notification.Error("Sync Config Error", "Sync config %{config_name} to %{node_name} failed", notificationPayload)
+		notification.Error("Sync Config Error", syncConfigErrorContent(userName), notificationPayload)
 		return
 	}
 
-	notification.Success("Sync Config Success", "Sync config %{config_name} to %{node_name} successfully", notificationPayload)
+	notification.Success("Sync Config Success", syncConfigSuccessContent(userName), notificationPayload)
 
 	return
+}
+
+// syncConfigSuccessContent and syncConfigErrorContent are kept separate so the
+// notification extractor pairs every message with the right notification title.
+func syncConfigSuccessContent(userName string) string {
+	if userName == "" {
+		return "Sync config %{config_name} to %{node_name} successfully"
+	}
+	return "User %{user_name} synced config %{config_name} to %{node_name} successfully"
+}
+
+func syncConfigErrorContent(userName string) string {
+	if userName == "" {
+		return "Sync config %{config_name} to %{node_name} failed"
+	}
+	return "User %{user_name} failed to sync config %{config_name} to %{node_name}"
 }
 
 type RenameConfigPayload struct {
@@ -172,10 +209,9 @@ func (p *RenameConfigPayload) rename(node *model.Node) (err error) {
 		return
 	}
 
-	client := http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: settings.HTTPSettings.InsecureSkipVerify},
-		},
+	client, err := nodeauth.NewHTTPClient(node, 0)
+	if err != nil {
+		return err
 	}
 
 	payloadBytes, err := json.Marshal(gin.H{
@@ -194,7 +230,6 @@ func (p *RenameConfigPayload) rename(node *model.Node) (err error) {
 	if err != nil {
 		return
 	}
-	req.Header.Set("X-Node-Secret", node.Token)
 	resp, err := client.Do(req)
 	if err != nil {
 		return
@@ -224,13 +259,13 @@ func (p *RenameConfigPayload) rename(node *model.Node) (err error) {
 	return
 }
 
-func SyncDeleteOnRemoteServer(deletePath string, syncNodeIds []uint64) (err error) {
-	if deletePath == "" || len(syncNodeIds) == 0 {
+func SyncDeleteOnRemoteServer(ctx context.Context, deletePath string, syncNodeIds []uint64) (err error) {
+	if deletePath == "" || len(syncNodeIds) == 0 || isReplicatedChange(ctx, deletePath) {
 		return
 	}
 
 	nginxConfPath := nginx.GetConfPath()
-	if !helper.IsUnderDirectory(deletePath, nginxConfPath) {
+	if !nginx.IsUnderDirectory(deletePath, nginxConfPath) {
 		return e.NewWithParams(50006, ErrPathIsNotUnderTheNginxConfDir.Error(), deletePath, nginxConfPath)
 	}
 
@@ -264,10 +299,9 @@ type SyncDeleteNotificationPayload struct {
 }
 
 func (p *DeleteConfigPayload) delete(node *model.Node) (err error) {
-	client := http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: settings.HTTPSettings.InsecureSkipVerify},
-		},
+	client, err := nodeauth.NewHTTPClient(node, 0)
+	if err != nil {
+		return err
 	}
 
 	payloadBytes, err := json.Marshal(gin.H{
@@ -287,7 +321,6 @@ func (p *DeleteConfigPayload) delete(node *model.Node) (err error) {
 	if err != nil {
 		return
 	}
-	req.Header.Set("X-Node-Secret", node.Token)
 	resp, err := client.Do(req)
 	if err != nil {
 		return

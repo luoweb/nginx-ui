@@ -1,32 +1,30 @@
 package stream
 
 import (
+	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"runtime"
 
-	"github.com/0xJacky/Nginx-UI/internal/helper"
+	"github.com/0xJacky/Nginx-UI/internal/nginx"
+	"github.com/0xJacky/Nginx-UI/internal/nodeauth"
 	"github.com/0xJacky/Nginx-UI/internal/notification"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/query"
-	"github.com/go-resty/resty/v2"
 	"github.com/uozi-tech/cosy/logger"
 )
 
-// Delete deletes a site by removing the file in sites-available
-func Delete(name string) (err error) {
+// syncDelete dispatches the delete request to the stream's sync nodes. It is a
+// variable so tests can observe whether a delete reached the remote nodes.
+var syncDelete = dispatchSyncDelete
+
+// Delete deletes a stream by removing the file in streams-available. Every
+// refusal check runs before any side effect, so a refused delete leaves the
+// database record, the file and the remote nodes untouched.
+func Delete(ctx context.Context, name string) (err error) {
 	availablePath, err := ResolveAvailablePath(name)
 	if err != nil {
 		return err
-	}
-
-	syncDelete(name)
-
-	s := query.Site
-	_, err = s.Where(s.Path.Eq(availablePath)).Unscoped().Delete(&model.Site{})
-	if err != nil {
-		return
 	}
 
 	enabledPath, err := ResolveEnabledPath(name)
@@ -34,27 +32,51 @@ func Delete(name string) (err error) {
 		return err
 	}
 
-	if !helper.FileExists(availablePath) {
+	availableExists, err := nginx.Exists(availablePath)
+	if err != nil {
+		return err
+	}
+	if !availableExists {
 		return ErrStreamNotFound
 	}
 
-	if helper.FileExists(enabledPath) {
-		return ErrStreamIsEnabled
+	s := query.Stream
+
+	// Remote namespaces keep the enablement flag in the database instead of a
+	// streams-enabled symlink, so refuse the deletion the same way an enabled
+	// local stream is refused.
+	if IsRemoteDeploy(name) {
+		streamModel, err := s.Where(s.Path.Eq(availablePath)).First()
+		if err == nil && streamModel.RemoteEnabled {
+			return ErrStreamIsEnabled
+		}
+	} else {
+		enabledExists, err := nginx.Exists(enabledPath)
+		if err != nil {
+			return err
+		}
+		if enabledExists {
+			return ErrStreamIsEnabled
+		}
+	}
+
+	// The sync nodes are resolved from the stream record, so dispatch before the
+	// record is deleted.
+	syncDelete(ctx, name)
+
+	_, err = s.Where(s.Path.Eq(availablePath)).Unscoped().Delete(&model.Stream{})
+	if err != nil {
+		return
 	}
 
 	certModel := model.Cert{Filename: name}
 	_ = certModel.Remove()
 
-	err = os.Remove(availablePath)
-	if err != nil {
-		return
-	}
-
-	return
+	return nginx.Remove(availablePath)
 }
 
-func syncDelete(name string) {
-	nodes := getSyncNodes(name)
+func dispatchSyncDelete(ctx context.Context, name string) {
+	nodes := getSyncNodes(ctx, name)
 
 	for _, node := range nodes {
 		go func() {
@@ -65,10 +87,9 @@ func syncDelete(name string) {
 					logger.Errorf("%s\n%s", err, buf)
 				}
 			}()
-			client := resty.New()
+			client := nodeauth.NewRestyClient(node)
 			client.SetBaseURL(node.URL)
 			resp, err := client.R().
-				SetHeader("X-Node-Secret", node.Token).
 				Delete(fmt.Sprintf("/api/streams/%s", name))
 			if err != nil {
 				notification.Error("Delete Remote Stream Error", err.Error(), nil)

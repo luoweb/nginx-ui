@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import type { Cert } from '@/api/cert'
-import { CopyOutlined, InboxOutlined } from '@ant-design/icons-vue'
-import { useClipboard } from '@vueuse/core'
+import { CopyOutlined, FileZipOutlined, InboxOutlined } from '@antdv-next/icons'
+import certApi from '@/api/cert'
 import config from '@/api/config'
 import CodeEditor from '@/components/CodeEditor'
+import { copyText } from '@/lib/helper'
 import CertificateFileUpload from './CertificateFileUpload.vue'
 
 interface Props {
@@ -18,8 +19,6 @@ const { message } = App.useApp()
 
 // Use defineModel for two-way binding
 const data = defineModel<Cert>('data', { required: true })
-
-const { copy } = useClipboard()
 
 // Lazy load nginx config base path
 const nginxBasePath = ref<string>('')
@@ -106,13 +105,60 @@ async function copyToClipboard(text: string, label: string) {
     return
   }
   try {
-    await copy(text)
+    await copyText(text)
     message.success($gettext(`{label} copied to clipboard`).replace('{label}', label))
   }
   catch (error) {
     console.error(error)
     message.error($gettext('Failed to copy to clipboard'))
   }
+}
+
+// ZIP archive import
+const archiveInput = useTemplateRef<HTMLInputElement>('archiveInput')
+const isImportingArchive = ref(false)
+const maxArchiveSize = 5 * 1024 * 1024
+
+function isZipFile(file: File) {
+  return file.name.toLowerCase().endsWith('.zip')
+}
+
+async function importArchive(file: File) {
+  if (file.size > maxArchiveSize) {
+    message.error($gettext('File size cannot exceed 5MB'))
+    return
+  }
+
+  isImportingArchive.value = true
+  try {
+    const archive = await certApi.parse_archive(file)
+    data.value.ssl_certificate = archive.ssl_certificate
+    data.value.ssl_certificate_key = archive.ssl_certificate_key
+    await autoGeneratePaths(archive.name || file.name.replace(/\.zip$/i, ''), 'certificate')
+
+    message.success($gettext('Imported %{cert} and %{key} from the archive', {
+      cert: archive.certificate_file_name,
+      key: archive.private_key_file_name,
+    }))
+    if (archive.chain_completed_from_zip)
+      message.info($gettext('Intermediate certificates from the archive were appended to build the full chain'))
+  }
+  catch (error) {
+    // The HTTP interceptor already shows the translated backend error
+    console.error('Certificate archive import error:', error)
+  }
+  finally {
+    isImportingArchive.value = false
+  }
+}
+
+function handleArchiveSelect(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (file)
+    importArchive(file)
+  // Reset input value to allow selecting the same file again
+  input.value = ''
 }
 
 // Drag and drop state
@@ -178,9 +224,16 @@ function handleDrop(e: DragEvent, type: 'certificate' | 'key') {
     isDragOverKey.value = false
   }
 
-  const files = [...e.dataTransfer?.files || []]
+  const files = [
+    ...e.dataTransfer?.files || [],
+  ]
   if (files.length > 0) {
     const file = files[0]
+    if (isZipFile(file)) {
+      importArchive(file)
+      return
+    }
+
     const reader = new FileReader()
     reader.onload = e => {
       const content = e.target?.result as string
@@ -198,141 +251,175 @@ function handleDrop(e: DragEvent, type: 'certificate' | 'key') {
 
 <template>
   <div class="certificate-content-editor">
-    <!-- SSL Certificate Content -->
-    <AFormItem
-      :validate-status="errors?.ssl_certificate ? 'error' : ''"
-      :help="errors?.ssl_certificate === 'certificate'
-        ? $gettext('The input is not a SSL Certificate') : ''"
-    >
-      <template #label>
-        <div class="label-with-copy">
-          <span class="label-text">{{ $gettext('SSL Certificate Content') }}</span>
-          <AButton
-            v-if="data.ssl_certificate"
-            type="text"
-            size="small"
-            @click="copyToClipboard(data.ssl_certificate, $gettext('SSL Certificate Content'))"
-          >
-            <CopyOutlined />
-          </AButton>
-        </div>
-      </template>
-      <!-- Certificate File Upload -->
-      <CertificateFileUpload
-        v-if="!readonly"
-        type="certificate"
-        @upload="(content, fileName) => handleCertificateUpload(content, fileName)"
-      />
-
-      <div
-        v-if="!readonly"
-        class="code-editor-container"
-        @dragenter.prevent="(e) => handleDragEnter(e, 'certificate')"
-        @dragover.prevent="handleDragOver"
-        @dragleave.prevent="(e) => handleDragLeave(e, 'certificate')"
-        @drop.prevent="(e) => handleDrop(e, 'certificate')"
+    <div v-if="!readonly" class="archive-import">
+      <input
+        ref="archiveInput"
+        type="file"
+        accept=".zip,application/zip"
+        class="hidden"
+        @change="handleArchiveSelect"
       >
+      <AButton
+        :loading="isImportingArchive"
+        @click="archiveInput?.click()"
+      >
+        <template #icon>
+          <FileZipOutlined />
+        </template>
+        {{ $gettext('Import from ZIP') }}
+      </AButton>
+      <span class="hint-text">
+        {{ $gettext('Fills both the certificate and the private key from a downloaded certificate archive') }}
+      </span>
+    </div>
+
+    <!-- SSL Certificate Content -->
+    <ACard size="small" class="content-card" :title="$gettext('SSL Certificate Content')">
+      <template #extra>
+        <AButton
+          v-if="data.ssl_certificate"
+          type="text"
+          size="small"
+          @click="copyToClipboard(data.ssl_certificate, $gettext('SSL Certificate Content'))"
+        >
+          <CopyOutlined />
+        </AButton>
+      </template>
+      <AFormItem
+        :validate-status="errors?.ssl_certificate ? 'error' : ''"
+        :help="errors?.ssl_certificate === 'certificate'
+          ? $gettext('The input is not a SSL Certificate') : ''"
+      >
+        <!-- Certificate File Upload -->
+        <CertificateFileUpload
+          v-if="!readonly"
+          type="certificate"
+          @upload="(content, fileName) => handleCertificateUpload(content, fileName)"
+        />
+
+        <div
+          v-if="!readonly"
+          class="code-editor-container"
+          @dragenter.prevent="(e) => handleDragEnter(e, 'certificate')"
+          @dragover.prevent="handleDragOver"
+          @dragleave.prevent="(e) => handleDragLeave(e, 'certificate')"
+          @drop.prevent="(e) => handleDrop(e, 'certificate')"
+        >
+          <CodeEditor
+            v-model:content="data.ssl_certificate"
+            default-height="300px"
+            :readonly="readonly"
+            disable-code-completion
+            :placeholder="$gettext('Leave blank will not change anything')"
+          />
+          <div
+            v-if="isDragOverCert"
+            class="drag-overlay"
+          >
+            <div class="drag-content">
+              <InboxOutlined class="drag-icon" />
+              <p>{{ $gettext('Drop certificate file here') }}</p>
+            </div>
+          </div>
+        </div>
         <CodeEditor
+          v-else
           v-model:content="data.ssl_certificate"
           default-height="300px"
           :readonly="readonly"
           disable-code-completion
           :placeholder="$gettext('Leave blank will not change anything')"
         />
-        <div
-          v-if="isDragOverCert"
-          class="drag-overlay"
-        >
-          <div class="drag-content">
-            <InboxOutlined class="drag-icon" />
-            <p>{{ $gettext('Drop certificate file here') }}</p>
-          </div>
-        </div>
-      </div>
-      <CodeEditor
-        v-else
-        v-model:content="data.ssl_certificate"
-        default-height="300px"
-        :readonly="readonly"
-        disable-code-completion
-        :placeholder="$gettext('Leave blank will not change anything')"
-      />
-    </AFormItem>
+      </AFormItem>
+    </ACard>
 
     <!-- SSL Certificate Key Content -->
-    <AFormItem
-      :validate-status="errors?.ssl_certificate_key ? 'error' : ''"
-      :help="errors?.ssl_certificate_key === 'privatekey'
-        ? $gettext('The input is not a SSL Certificate Key') : ''"
-    >
-      <template #label>
-        <div class="label-with-copy">
-          <span class="label-text">{{ $gettext('SSL Certificate Key Content') }}</span>
-          <AButton
-            v-if="data.ssl_certificate_key"
-            type="text"
-            size="small"
-            @click="copyToClipboard(data.ssl_certificate_key, $gettext('SSL Certificate Key Content'))"
-          >
-            <CopyOutlined />
-          </AButton>
-        </div>
+    <ACard size="small" class="content-card" :title="$gettext('SSL Certificate Key Content')">
+      <template #extra>
+        <AButton
+          v-if="data.ssl_certificate_key"
+          type="text"
+          size="small"
+          @click="copyToClipboard(data.ssl_certificate_key, $gettext('SSL Certificate Key Content'))"
+        >
+          <CopyOutlined />
+        </AButton>
       </template>
-      <!-- Private Key File Upload -->
-      <CertificateFileUpload
-        v-if="!readonly"
-        type="key"
-        @upload="(content, fileName) => handlePrivateKeyUpload(content, fileName)"
-      />
-
-      <div
-        v-if="!readonly"
-        class="code-editor-container"
-        @dragenter.prevent="(e) => handleDragEnter(e, 'key')"
-        @dragover.prevent="handleDragOver"
-        @dragleave.prevent="(e) => handleDragLeave(e, 'key')"
-        @drop.prevent="(e) => handleDrop(e, 'key')"
+      <AFormItem
+        :validate-status="errors?.ssl_certificate_key ? 'error' : ''"
+        :help="errors?.ssl_certificate_key === 'privatekey'
+          ? $gettext('The input is not a SSL Certificate Key') : ''"
       >
+        <!-- Private Key File Upload -->
+        <CertificateFileUpload
+          v-if="!readonly"
+          type="key"
+          @upload="(content, fileName) => handlePrivateKeyUpload(content, fileName)"
+        />
+
+        <div
+          v-if="!readonly"
+          class="code-editor-container"
+          @dragenter.prevent="(e) => handleDragEnter(e, 'key')"
+          @dragover.prevent="handleDragOver"
+          @dragleave.prevent="(e) => handleDragLeave(e, 'key')"
+          @drop.prevent="(e) => handleDrop(e, 'key')"
+        >
+          <CodeEditor
+            v-model:content="data.ssl_certificate_key"
+            default-height="300px"
+            :readonly="readonly"
+            disable-code-completion
+            :placeholder="$gettext('Leave blank will not change anything')"
+          />
+          <div
+            v-if="isDragOverKey"
+            class="drag-overlay"
+          >
+            <div class="drag-content">
+              <InboxOutlined class="drag-icon" />
+              <p>{{ $gettext('Drop private key file here') }}</p>
+            </div>
+          </div>
+        </div>
         <CodeEditor
+          v-else
           v-model:content="data.ssl_certificate_key"
           default-height="300px"
           :readonly="readonly"
           disable-code-completion
           :placeholder="$gettext('Leave blank will not change anything')"
         />
-        <div
-          v-if="isDragOverKey"
-          class="drag-overlay"
-        >
-          <div class="drag-content">
-            <InboxOutlined class="drag-icon" />
-            <p>{{ $gettext('Drop private key file here') }}</p>
-          </div>
-        </div>
-      </div>
-      <CodeEditor
-        v-else
-        v-model:content="data.ssl_certificate_key"
-        default-height="300px"
-        :readonly="readonly"
-        disable-code-completion
-        :placeholder="$gettext('Leave blank will not change anything')"
-      />
-    </AFormItem>
+      </AFormItem>
+    </ACard>
   </div>
 </template>
 
 <style scoped lang="less">
 .certificate-content-editor {
-  .label-with-copy {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    width: 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
 
-    .label-text {
-      color: rgba(0, 0, 0, 0.85);
+  .archive-import {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+
+    .hint-text {
+      font-size: 14px;
+      color: rgba(0, 0, 0, 0.45);
     }
+  }
+
+  .content-card :deep(.ant-card-body) {
+    padding: 12px;
+  }
+
+  .content-card :deep(.ant-form-item) {
+    margin-bottom: 0;
   }
 
   .code-editor-container {
@@ -372,13 +459,17 @@ function handleDrop(e: DragEvent, type: 'certificate' | 'key') {
   }
 }
 
+@media (max-width: 991px) {
+  .certificate-content-editor {
+    grid-template-columns: 1fr;
+  }
+}
+
 // 暗夜模式适配
 .dark {
   .certificate-content-editor {
-    .label-with-copy {
-      .label-text {
-        color: rgba(255, 255, 255, 0.85);
-      }
+    .archive-import .hint-text {
+      color: rgba(255, 255, 255, 0.45);
     }
 
     .code-editor-container {

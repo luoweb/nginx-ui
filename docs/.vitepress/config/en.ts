@@ -1,4 +1,5 @@
 import { LocaleSpecificConfig, DefaultTheme } from 'vitepress'
+import { pluginNav, pluginSidebar } from './plugin'
 import { demoUrl } from './common'
 
 export const enConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
@@ -6,11 +7,13 @@ export const enConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
     nav: [
       { text: 'Home', link: '/' },
       { text: 'Guide', link: '/guide/about' },
+      pluginNav('en'),
       { text: 'Sponsor', link: '/sponsor' },
       { text: 'Demo', link: demoUrl }
     ],
 
     sidebar: {
+      ...pluginSidebar('en'),
       '/guide/': [
         {
           text: 'Introduction',
@@ -20,7 +23,20 @@ export const enConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
             { text: 'Getting Started', link: '/guide/getting-started' },
             { text: 'Install with Homebrew', link: '/guide/install-homebrew' },
             { text: 'Install with Winget', link: '/guide/install-winget' },
-            { text: 'Install Script', link: '/guide/install-script-linux' }
+            { text: 'Install Script', link: '/guide/install-script-linux' },
+            { text: 'Install on Kubernetes', link: '/guide/install-kubernetes' },
+            { text: 'Install on OpenWrt', link: '/guide/install-openwrt' },
+            { text: 'Install on Unraid', link: '/guide/install-unraid' },
+            { text: 'Upgrading to v3', link: '/guide/upgrade-v3' },
+            { text: 'Certificate Migration Guide', link: '/guide/cert-migration' }
+          ]
+        },
+        {
+          text: 'Deployment',
+          collapsed: false,
+          items: [
+            { text: 'Manage Host Nginx from Docker', link: '/guide/manage-host-nginx-from-docker' },
+            { text: 'Manage Multi-Host Nginx with Cluster', link: '/guide/manage-multi-host-nginx-with-cluster' }
           ]
         },
         {
@@ -31,6 +47,7 @@ export const enConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
             { text: 'Build', link: '/guide/build' },
             { text: 'Project Structure', link: '/guide/project-structure' },
             { text: 'Config Template', link: '/guide/nginx-ui-template' },
+            { text: 'Snippets', link: '/guide/snippets' },
             { text: 'Translation', link: '/guide/dev-translate' },
             { text: 'Contributing', link: '/guide/contributing' }
           ]
@@ -42,6 +59,15 @@ export const enConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
             { text: 'Overview', link: '/guide/mcp' },
             { text: 'Configuration Management', link: '/guide/mcp-config' },
             { text: 'Nginx Service Management', link: '/guide/mcp-nginx' },
+          ]
+        },
+        {
+          text: 'Automation',
+          collapsed: false,
+          items: [
+            { text: 'Command Line Interface', link: '/guide/cli' },
+            { text: 'MFA Policy and Recovery', link: '/guide/mfa' },
+            { text: 'Ingress API', link: '/guide/ingress' },
           ]
         },
         {
@@ -61,7 +87,9 @@ export const enConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
             { text: 'Nginx', link: '/guide/config-nginx' },
             { text: 'Nginx Log', link: '/guide/config-nginx-log' },
             { text: 'Node', link: '/guide/config-node' },
+            { text: 'Open ID Connect (OIDC)', link: '/guide/config-oidc' },
             { text: 'Open AI', link: '/guide/config-openai' },
+            { text: 'Plugin', link: '/guide/config-plugin' },
             { text: 'Server', link: '/guide/config-server' },
             { text: 'Site Check', link: '/guide/config-sitecheck' },
             { text: 'Terminal', link: '/guide/config-terminal' },

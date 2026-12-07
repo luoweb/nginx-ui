@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/0xJacky/Nginx-UI/internal/nginx"
 	"github.com/uozi-tech/cosy/logger"
 )
 
@@ -37,6 +38,8 @@ func (c ConfigsSort) Less(i, j int) bool {
 		flag = c.ConfigList[i].Status > c.ConfigList[j].Status
 	case "namespace_id":
 		flag = c.ConfigList[i].NamespaceID > c.ConfigList[j].NamespaceID
+	case "index":
+		flag = c.ConfigList[i].Index > c.ConfigList[j].Index
 	}
 
 	if c.ConfigList[i].IsDir != c.ConfigList[j].IsDir {
@@ -73,7 +76,7 @@ func GetConfigList(relativePath string, filter func(file os.FileInfo) bool) ([]C
 		return nil, err
 	}
 
-	configFiles, err := os.ReadDir(resolvedPath)
+	configFiles, err := nginx.ReadDir(resolvedPath)
 	if err != nil {
 		return nil, err
 	}
@@ -99,14 +102,14 @@ func GetConfigList(relativePath string, filter func(file os.FileInfo) bool) ([]C
 			}
 		case mode&os.ModeSymlink != 0: // is a symbol
 			var targetPath string
-			targetPath, err = os.Readlink(filepath.Join(resolvedPath, file.Name()))
+			targetPath, err = nginx.Readlink(filepath.Join(resolvedPath, file.Name()))
 			if err != nil {
 				logger.Error("Read Symlink Error", targetPath, err)
 				continue
 			}
 
 			var targetInfo os.FileInfo
-			targetInfo, err = os.Stat(targetPath)
+			targetInfo, err = nginx.Stat(targetPath)
 			if err != nil {
 				logger.Error("Stat Error", targetPath, err)
 				continue

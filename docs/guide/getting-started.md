@@ -36,6 +36,9 @@ We provide several installation methods to suit different needs:
 - **Windows**: Use [Winget](./install-winget) for Windows package management
 - **Linux**: Use the [installation script](./install-script-linux) to directly control the host machine's Nginx
 - **Docker**: [Install via Docker](#install-with-docker) with our bundled image that includes Nginx
+- **Kubernetes**: Use the [official Helm chart](./install-kubernetes) with persistent volumes
+- **OpenWrt 25.12+**: Use the [self-hosted signed APK repository](./install-openwrt)
+- **Unraid**: Use the [official standalone or SWAG Community Applications template](./install-unraid)
 - **Advanced**: Download from [latest release](https://github.com/0xJacky/nginx-ui/releases/latest) and [run executable directly](#run-executable-directly), or [manually build it](./build)
 
 In the first runtime of Nginx UI, please visit `http://<your_server_ip>:<listen_port>`
@@ -58,6 +61,13 @@ You can obtain it in different ways depending on how you installed Nginx UI:
 - **Run executable directly / manual build**: Read `.install_secret` from the same directory as the config file you pass to `-config`.
 
 The secret is only valid during the first-run setup window and will be removed after setup completes or expires.
+
+### Two-factor authentication on the first sign-in
+
+The install wizard turns on **Require MFA for all users** by default. After installation, the first
+sign-in asks you to set up a TOTP authenticator app and shows recovery codes. Save them
+somewhere outside Nginx UI. To skip this, turn the switch off in the wizard or set
+`NGINX_UI_AUTH_MFA_REQUIRED=false`. See [MFA policy and recovery](./mfa#new-installations).
 
 ## Install with Homebrew
 
@@ -162,6 +172,9 @@ docker run -dit \
 In this example, port `80` and `443` of the container are mapped to port `8080` and `8443` of the host respectively.
 You need to visit `http://<your_server_ip>:8080` to access Nginx UI.
 
+The image bundles the official DNS-01 plugin and installs it on the first start. Installed plugins are kept in
+`/etc/nginx-ui/plugins`, so keep `/etc/nginx-ui` on a volume as in the example. See [Upgrading to v3](./upgrade-v3.md).
+
 ## Run Executable Directly
 
 It is not recommended to run the Nginx UI executable directly for non-testing purposes.
@@ -188,7 +201,7 @@ nginx-ui -config app.ini
 ```
 
 ```shell [In Background]
-nohup ./nginx-ui -config app.ini &
+nohup ./nginx-ui -config app.ini -pidfile nginx-ui.pid &
 ```
 
 :::
@@ -203,7 +216,7 @@ nohup ./nginx-ui -config app.ini &
 ```
 
 ```shell [In Background]
-kill -9 $(ps -aux | grep nginx-ui | grep -v grep | awk '{print $2}')
+kill -TERM "$(cat nginx-ui.pid)"
 ```
 
 :::

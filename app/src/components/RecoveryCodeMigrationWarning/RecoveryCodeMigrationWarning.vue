@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { WarningOutlined } from '@ant-design/icons-vue'
+import { WarningOutlined } from '@antdv-next/icons'
 import { useElementSize } from '@vueuse/core'
 import { useUserStore } from '@/pinia'
 
 const props = defineProps<{
-  headerWeight?: number
-  userWrapperWidth?: number
+  /** Room left in the header once the breadcrumb and the icons are placed. */
+  availableWidth?: number
 }>()
 
 const router = useRouter()
@@ -17,15 +17,17 @@ const { width: alertWidth } = useElementSize(alertEl)
 
 const hasMigrationWarning = computed(() => twoFAStatus.value.recovery_codes_migration_required)
 
-const shouldHideAlert = computed(() => {
-  if (!props.headerWeight || !props.userWrapperWidth || !alertWidth.value)
-    return false
-  return (props.headerWeight - props.userWrapperWidth - alertWidth.value - 60) < props.userWrapperWidth
-})
+// The full alert stays rendered while collapsed, taken out of the flow, so its
+// width is still known when deciding whether it fits again.
+const shouldHideAlert = computed(() => props.availableWidth !== undefined
+  && alertWidth.value > 0
+  && alertWidth.value > props.availableWidth)
 
-const iconRightPosition = computed(() => {
-  return props.userWrapperWidth ? `${props.userWrapperWidth + 82}px` : '82px'
-})
+// The header centers the banners only while one shows the full alert; a lone
+// icon stays next to the header icons.
+const isExpanded = computed(() => hasMigrationWarning.value && !shouldHideAlert.value)
+
+defineExpose({ isExpanded })
 
 function openRecoveryCodes() {
   router.push('/profile')
@@ -34,11 +36,11 @@ function openRecoveryCodes() {
 
 <template>
   <div v-show="hasMigrationWarning">
-    <div ref="alertEl" class="migration-alert" :style="{ visibility: shouldHideAlert ? 'hidden' : 'visible' }">
+    <div ref="alertEl" class="migration-alert" :class="{ measuring: shouldHideAlert }">
       <AAlert
         type="warning"
         show-icon
-        :message="$gettext('Legacy recovery code is deprecated. Generate new recovery codes to keep account recovery secure.')"
+        :title="$gettext('Legacy recovery code is deprecated. Generate new recovery codes to keep account recovery secure.')"
       >
         <template #action>
           <AButton class="ml-4" size="small" @click="openRecoveryCodes">
@@ -55,7 +57,6 @@ function openRecoveryCodes() {
     >
       <WarningOutlined
         class="warning-icon"
-        :style="{ right: iconRightPosition }"
         @click="openRecoveryCodes"
       />
       <template #content>
@@ -76,17 +77,15 @@ function openRecoveryCodes() {
 </template>
 
 <style lang="less" scoped>
-.migration-alert {
+.migration-alert.measuring {
   position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .warning-icon {
-  position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
+  display: flex;
+  font-size: 16px;
   color: #faad14;
   cursor: pointer;
 }

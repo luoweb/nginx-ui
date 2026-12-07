@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/0xJacky/Nginx-UI/internal/event"
 	"github.com/0xJacky/Nginx-UI/internal/notification"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/query"
@@ -30,9 +32,10 @@ type ExecutionResult struct {
 //
 // Returns:
 //   - error: CosyError if backup execution fails, nil if successful
-func ExecuteAutoBackup(autoBackup *model.AutoBackup) error {
+func ExecuteAutoBackup(autoBackup *model.AutoBackup) (err error) {
 	logger.Infof("Starting auto backup task: %s (ID: %d, Type: %s, Storage: %s)",
 		autoBackup.GetName(), autoBackup.ID, autoBackup.BackupType, autoBackup.StorageType)
+	defer func() { event.PublishBackupCompleted(autoBackup.GetName(), err == nil) }()
 
 	// Validate storage configuration before starting backup
 	if err := validateStorageConfiguration(autoBackup); err != nil {
@@ -97,6 +100,9 @@ func ExecuteAutoBackup(autoBackup *model.AutoBackup) error {
 		return uploadErr
 	}
 
+	// Apply the retention policy; deleting old backups never fails the new backup
+	applyRetentionPolicy(autoBackup, result)
+
 	logger.Infof("Auto backup task %s completed successfully, file: %s", autoBackup.Name, result.FilePath)
 	if updateErr := updateBackupStatusWithTime(autoBackup.ID, model.BackupStatusSuccess, "", &now); updateErr != nil {
 		logger.Errorf("Failed to update backup status to success: %v", updateErr)
@@ -147,17 +153,12 @@ func executeBackupByType(autoBackup *model.AutoBackup) (*ExecutionResult, error)
 //   - error: CosyError if backup creation fails
 func createEncryptedBackup(autoBackup *model.AutoBackup) (*ExecutionResult, error) {
 	// Generate unique filename with timestamp
-	filename := fmt.Sprintf("%s_%d.zip", autoBackup.GetName(), time.Now().Unix())
+	filename := fmt.Sprintf("%s%d.zip", autoBackupFilePrefix(autoBackup), time.Now().Unix())
 
 	// Determine output path based on storage type
-	var outputPath string
-	if autoBackup.StorageType == model.StorageTypeS3 {
-		// For S3 storage, create temporary file
-		tempDir := os.TempDir()
-		outputPath = filepath.Join(tempDir, filename)
-	} else {
-		// For local storage, use the configured storage path
-		outputPath = filepath.Join(autoBackup.StoragePath, filename)
+	outputPath, err := buildAutoBackupOutputPath(autoBackup, filename)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create backup using the main backup function
@@ -204,17 +205,12 @@ func createCustomDirectoryBackup(autoBackup *model.AutoBackup) (*ExecutionResult
 	}
 
 	// Generate unique filename with timestamp
-	filename := fmt.Sprintf("custom_dir_%s_%d.zip", autoBackup.GetName(), time.Now().Unix())
+	filename := fmt.Sprintf("%s%d.zip", autoBackupFilePrefix(autoBackup), time.Now().Unix())
 
 	// Determine output path based on storage type
-	var outputPath string
-	if autoBackup.StorageType == model.StorageTypeS3 {
-		// For S3 storage, create temporary file
-		tempDir := os.TempDir()
-		outputPath = filepath.Join(tempDir, filename)
-	} else {
-		// For local storage, use the configured storage path
-		outputPath = filepath.Join(autoBackup.StoragePath, filename)
+	outputPath, err := buildAutoBackupOutputPath(autoBackup, filename)
+	if err != nil {
+		return nil, err
 	}
 
 	// Create unencrypted ZIP archive of the custom directory
@@ -260,6 +256,136 @@ func writeKeyFile(keyPath, aesKey, aesIv string) error {
 		return cosy.WrapErrorWithParams(ErrAutoBackupWriteKeyFile, err.Error())
 	}
 	return nil
+}
+
+func buildAutoBackupOutputPath(autoBackup *model.AutoBackup, filename string) (string, error) {
+	baseDir := autoBackup.StoragePath
+	// Remote storage uploads from a temporary copy that is removed afterwards.
+	if autoBackup.StorageType == model.StorageTypeS3 || autoBackup.IsPluginStorage() {
+		baseDir = os.TempDir()
+	}
+
+	return resolveAutoBackupOutputPath(baseDir, filename)
+}
+
+func resolveAutoBackupOutputPath(baseDir, filename string) (string, error) {
+	if strings.TrimSpace(baseDir) == "" {
+		return "", cosy.WrapErrorWithParams(ErrInvalidPath, "storage path cannot be empty")
+	}
+
+	if err := validateAutoBackupFilename(filename); err != nil {
+		return "", err
+	}
+
+	cleanBaseDir := filepath.Clean(baseDir)
+	outputPath := filepath.Join(cleanBaseDir, filename)
+
+	baseDirAbs, err := filepath.Abs(cleanBaseDir)
+	if err != nil {
+		return "", cosy.WrapErrorWithParams(ErrInvalidPath, fmt.Sprintf("cannot resolve storage path %s: %v", baseDir, err))
+	}
+
+	outputPathAbs, err := filepath.Abs(outputPath)
+	if err != nil {
+		return "", cosy.WrapErrorWithParams(ErrInvalidPath, fmt.Sprintf("cannot resolve backup path %s: %v", outputPath, err))
+	}
+
+	if !isPathInsideBaseDir(baseDirAbs, outputPathAbs) {
+		return "", cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename,
+			fmt.Sprintf("backup path %s is outside storage path %s", outputPathAbs, baseDirAbs))
+	}
+
+	return outputPath, nil
+}
+
+func validateAutoBackupName(name string) error {
+	filenamePart := strings.ReplaceAll(strings.TrimSpace(name), " ", "_")
+	if filenamePart == "" {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "name cannot be empty")
+	}
+
+	return validateAutoBackupFilename(filenamePart)
+}
+
+func validateAutoBackupFilename(filename string) error {
+	if strings.TrimSpace(filename) == "" {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename cannot be empty")
+	}
+	if filename == "." {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename cannot be current directory")
+	}
+	if filename != strings.TrimSpace(filename) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains leading or trailing whitespace")
+	}
+	if strings.Contains(filename, "\x00") {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains null byte")
+	}
+	if filepath.IsAbs(filename) || pathpkg.IsAbs(filename) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must be relative")
+	}
+	if hasWindowsDrivePrefix(filename) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains Windows drive prefix")
+	}
+	if strings.HasPrefix(filename, `\\`) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains Windows UNC prefix")
+	}
+	if strings.ContainsAny(filename, `<>:"|?*`) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename contains Windows reserved characters")
+	}
+	if isWindowsReservedFilename(filename) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename uses a Windows reserved name")
+	}
+	if strings.ContainsAny(filename, `/\`) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must not contain path separators")
+	}
+	if strings.Contains(filename, "..") {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must not contain directory traversal")
+	}
+	if filepath.Clean(filename) != filename || pathpkg.Clean(filename) != filename {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename changes after cleaning")
+	}
+	if filepath.Base(filename) != filename || pathpkg.Base(filename) != filename {
+		return cosy.WrapErrorWithParams(ErrAutoBackupInvalidFilename, "filename must be a base name")
+	}
+
+	return nil
+}
+
+func hasWindowsDrivePrefix(value string) bool {
+	if len(value) < 2 || value[1] != ':' {
+		return false
+	}
+
+	first := value[0]
+	return (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+}
+
+func isWindowsReservedFilename(filename string) bool {
+	baseName := filename
+	if dotIndex := strings.IndexByte(baseName, '.'); dotIndex >= 0 {
+		baseName = baseName[:dotIndex]
+	}
+
+	switch strings.ToUpper(baseName) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPathInsideBaseDir(baseDir, targetPath string) bool {
+	relPath, err := filepath.Rel(baseDir, targetPath)
+	if err != nil {
+		return false
+	}
+
+	return relPath != "." &&
+		!filepath.IsAbs(relPath) &&
+		relPath != ".." &&
+		!strings.HasPrefix(relPath, ".."+string(os.PathSeparator))
 }
 
 // updateBackupStatus updates the backup status in the database.
@@ -344,9 +470,17 @@ func validateStorageConfiguration(autoBackup *model.AutoBackup) error {
 		}
 		return s3Client.TestS3Connection(context.Background())
 	default:
+		if autoBackup.IsPluginStorage() {
+			ctx, cancel := context.WithTimeout(context.Background(), pluginStorageCheckTimeout)
+			defer cancel()
+			return validateSourceStorage(ctx, autoBackup)
+		}
 		return cosy.WrapErrorWithParams(ErrAutoBackupUnsupportedType, string(autoBackup.StorageType))
 	}
 }
+
+// pluginStorageCheckTimeout bounds the configuration check before a run.
+const pluginStorageCheckTimeout = time.Minute
 
 // handleBackupStorage handles the storage of backup files based on storage type.
 // This function routes backup storage to the appropriate handler (local or S3).
@@ -367,6 +501,10 @@ func handleBackupStorage(autoBackup *model.AutoBackup, result *ExecutionResult) 
 		// For S3 storage, upload files to S3 and optionally clean up local files
 		return handleS3Storage(autoBackup, result)
 	default:
+		if autoBackup.IsPluginStorage() {
+			// The plugin adapter bounds every call with its own timeout.
+			return handleSourceStorage(context.Background(), autoBackup, result)
+		}
 		return cosy.WrapErrorWithParams(ErrAutoBackupUnsupportedType, string(autoBackup.StorageType))
 	}
 }
@@ -428,7 +566,8 @@ func cleanupLocalBackupFiles(result *ExecutionResult) error {
 }
 
 // ValidateAutoBackupConfig performs comprehensive validation of auto backup configuration.
-// This function centralizes all validation logic for both creation and modification.
+// It is used on creation. Modification goes through ValidateAutoBackupUpdate,
+// which runs the same checks but lets a task keep its stored name.
 //
 // Parameters:
 //   - config: Auto backup configuration to validate
@@ -436,6 +575,23 @@ func cleanupLocalBackupFiles(result *ExecutionResult) error {
 // Returns:
 //   - error: CosyError if validation fails, nil if configuration is valid
 func ValidateAutoBackupConfig(config *model.AutoBackup) error {
+	return validateAutoBackupConfig(config, true)
+}
+
+// ValidateAutoBackupUpdate validates a modified auto backup configuration.
+// A task created before names were checked can keep its stored name, so the
+// name is only validated when it differs from the stored one.
+func ValidateAutoBackupUpdate(config, stored *model.AutoBackup) error {
+	return validateAutoBackupConfig(config, config.Name != stored.Name)
+}
+
+func validateAutoBackupConfig(config *model.AutoBackup, checkName bool) error {
+	if checkName && config.Name != "" {
+		if err := validateAutoBackupName(config.Name); err != nil {
+			return err
+		}
+	}
+
 	// Validate backup path for custom directory backup type
 	if config.BackupType == model.BackupTypeCustomDir {
 		if config.BackupPath == "" {
@@ -460,6 +616,15 @@ func ValidateAutoBackupConfig(config *model.AutoBackup) error {
 		if err := ValidateS3Config(config); err != nil {
 			return err
 		}
+	}
+
+	// A plugin backend is checked by ValidatePluginStorage, which needs the
+	// whole stored configuration and may call the plugin.
+	if config.StorageType != "" && !IsValidStorageType(config.StorageType) {
+		return cosy.WrapErrorWithParams(ErrAutoBackupUnsupportedType, string(config.StorageType))
+	}
+	if config.RetentionCount < 0 {
+		return cosy.WrapErrorWithParams(ErrInvalidPath, "retention count cannot be negative")
 	}
 
 	return nil
@@ -490,38 +655,6 @@ func ValidateS3Config(config *model.AutoBackup) error {
 	// Return error if any required fields are missing
 	if len(missingFields) > 0 {
 		return cosy.WrapErrorWithParams(ErrAutoBackupS3ConfigIncomplete, strings.Join(missingFields, ", "))
-	}
-
-	return nil
-}
-
-// RestoreAutoBackup restores a soft-deleted auto backup configuration.
-// This function restores the backup configuration and re-registers the cron job if enabled.
-//
-// Parameters:
-//   - id: Auto backup configuration ID to restore
-//
-// Returns:
-//   - error: Database error if restore fails
-func RestoreAutoBackup(id uint64) error {
-	// Restore the soft-deleted record
-	_, err := query.AutoBackup.Unscoped().Where(query.AutoBackup.ID.Eq(id)).Update(query.AutoBackup.DeletedAt, nil)
-	if err != nil {
-		return err
-	}
-
-	// Get the restored backup configuration
-	autoBackup, err := GetAutoBackupByID(id)
-	if err != nil {
-		return err
-	}
-
-	// Re-register cron job if the backup is enabled
-	if autoBackup.Enabled {
-		// Import cron package to register the job
-		// Note: This would require importing the cron package, which might create circular dependency
-		// The actual implementation should be handled at the API level
-		logger.Infof("Auto backup %d restored and needs cron job registration", id)
 	}
 
 	return nil

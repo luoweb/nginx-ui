@@ -4,10 +4,11 @@ import {
   ClockCircleOutlined,
   CodeOutlined,
   ExclamationCircleOutlined,
+  SafetyCertificateOutlined,
   SettingOutlined,
-} from '@ant-design/icons-vue'
+} from '@antdv-next/icons'
 import { truncate, upperFirst } from 'lodash'
-import { SiteStatus } from '@/constants/site-status'
+import { SiteError, SiteStatus } from '@/constants/site-status'
 
 interface Props {
   site: SiteInfo
@@ -33,11 +34,11 @@ function openSite(site: SiteInfo) {
     return
   }
 
-  // Use display_url if available, otherwise construct from scheme and host_port
-  let targetUrl = site.display_url || site.url
+  // Prefer user-configured click URL from health check config.
+  let targetUrl = site.health_check_config?.click_url || site.display_url || site.url
 
   // If we have scheme and host_port, construct the URL
-  if (site.scheme && site.host_port && (site.scheme === 'http' || site.scheme === 'https')) {
+  if (!site.health_check_config?.click_url && site.scheme && site.host_port && (site.scheme === 'http' || site.scheme === 'https')) {
     targetUrl = `${site.scheme}://${site.host_port}`
   }
 
@@ -84,6 +85,28 @@ function getInitials(name: string): string {
   )
 }
 
+// Turn the backend error category into a short, readable reason. The raw
+// error stays available as the tooltip, so operators can tell "nothing is
+// listening" apart from "the certificate is not trusted" at a glance.
+function getErrorSummary(site: SiteInfo): string {
+  switch (site.error_type) {
+    case SiteError.TLS:
+      return $gettext('TLS certificate not trusted')
+    case SiteError.DNS:
+      return $gettext('Hostname could not be resolved')
+    case SiteError.CONNECTION_REFUSED:
+      return $gettext('Connection refused')
+    case SiteError.TIMEOUT:
+      return $gettext('Connection timed out')
+    case SiteError.NETWORK:
+      return $gettext('Network unreachable')
+    case SiteError.REQUEST:
+      return $gettext('Invalid health check request')
+    default:
+      return site.error ?? ''
+  }
+}
+
 // Get status CSS class
 function getStatusClass(status: string): string {
   switch (status) {
@@ -99,6 +122,26 @@ function getStatusClass(status: string): string {
       return 'status-unknown'
   }
 }
+
+function formatCertRemaining(site: SiteInfo): string {
+  if (site.cert_days_remaining === undefined)
+    return ''
+
+  if (site.cert_days_remaining < 0)
+    return $gettext('Expired')
+
+  return $gettext('%{days}d', {
+    days: String(site.cert_days_remaining),
+  })
+}
+
+function getSiteTitle(site: SiteInfo): string {
+  const baseName = site.site_name || site.name
+  if (Number.isFinite(site.index) && site.index > 0)
+    return `${baseName} [${site.index}]`
+
+  return baseName
+}
 </script>
 
 <template>
@@ -113,56 +156,87 @@ function getStatusClass(status: string): string {
     @click="!settingsMode && canOpenSite(site) && openSite(site)"
   >
     <div class="site-card-header">
-      <div class="site-icon">
-        <img
-          v-if="site.favicon_data"
-          :src="site.favicon_data"
-          :alt="site.name"
-          class="w-8 h-8 rounded"
-          @error="handleFaviconError"
-        >
-        <div
-          v-else
-          class="avatar-fallback"
-          :style="{ backgroundColor: getAvatarColor(site.name) }"
-        >
-          {{ getInitials(site.name) }}
+      <div class="site-main">
+        <div class="site-icon">
+          <img
+            v-if="site.favicon_data"
+            :src="site.favicon_data"
+            :alt="site.name"
+            class="w-8 h-8 rounded"
+            @error="handleFaviconError"
+          >
+          <div
+            v-else
+            class="avatar-fallback"
+            :style="{ backgroundColor: getAvatarColor(site.name) }"
+          >
+            {{ getInitials(site.name) }}
+          </div>
+        </div>
+
+        <div class="site-info">
+          <h3 class="site-title">
+            {{ getSiteTitle(site) }}
+          </h3>
         </div>
       </div>
 
-      <div v-if="!settingsMode && site.health_check_enabled" class="site-status">
+      <div v-if="!settingsMode" class="site-status">
+        <ATag
+          v-if="!site.health_check_enabled"
+          data-testid="site-health-check-disabled"
+          color="default"
+          variant="filled"
+        >
+          {{ $gettext('Disabled') }}
+        </ATag>
+        <ATag
+          v-else-if="!site.effective_health_check_enabled"
+          data-testid="site-health-check-paused"
+          color="warning"
+          variant="filled"
+        >
+          {{ $gettext('Paused') }}
+        </ATag>
         <div
+          v-else
+          data-testid="site-health-check-status"
           class="status-indicator"
           :class="getStatusClass(site.status)"
         />
       </div>
     </div>
 
-    <div class="site-info">
-      <h3 class="site-title">
-        {{ site.title || site.name }}
-      </h3>
-      <p class="site-url">
-        <span v-if="site.scheme && site.host_port" class="url-parts">
-          <span class="scheme">{{ site.scheme }}://</span><span class="host-port">{{ site.host_port }}</span>
-        </span>
-        <span v-else>{{ site.display_url || site.url }}</span>
-      </p>
+    <p class="site-url">
+      <span v-if="site.scheme && site.host_port" class="url-parts">
+        <span class="scheme">{{ site.scheme }}://</span><span class="host-port">{{ site.host_port }}</span>
+      </span>
+      <span v-else>{{ site.display_url || site.url }}</span>
+    </p>
 
-      <div class="site-details">
-        <div v-if="site.status === SiteStatus.ONLINE" class="detail-item">
-          <ClockCircleOutlined class="detail-icon" />
-          <span>{{ site.response_time }}ms</span>
-        </div>
-        <div v-if="site.status_code" class="detail-item">
-          <CodeOutlined class="detail-icon" />
-          <span>{{ site.status_code }}</span>
-        </div>
-        <div v-if="site.error" class="detail-item error">
-          <ExclamationCircleOutlined class="detail-icon" />
-          <span>{{ site.error }}</span>
-        </div>
+    <div class="site-details">
+      <div v-if="site.status === SiteStatus.ONLINE" class="detail-item">
+        <ClockCircleOutlined class="detail-icon" />
+        <span>{{ site.response_time }}ms</span>
       </div>
+      <div v-if="site.status_code" class="detail-item">
+        <CodeOutlined class="detail-icon" />
+        <span>{{ site.status_code }}</span>
+      </div>
+      <div
+        v-if="site.cert_days_remaining !== undefined"
+        class="detail-item"
+        :class="{ error: site.cert_days_remaining < 0 }"
+      >
+        <SafetyCertificateOutlined class="detail-icon" />
+        <span>{{ formatCertRemaining(site) }}</span>
+      </div>
+      <ATooltip v-if="site.error" :title="site.error">
+        <div class="detail-item error" data-testid="site-health-check-error">
+          <ExclamationCircleOutlined class="detail-icon" />
+          <span>{{ getErrorSummary(site) }}</span>
+        </div>
+      </ATooltip>
     </div>
 
     <!-- Settings button in settings mode -->
@@ -196,7 +270,7 @@ function getStatusClass(status: string): string {
 }
 
 .site-card.clickable {
-  @apply cursor-pointer hover:scale-105;
+  @apply cursor-pointer;
 }
 
 .site-card.non-clickable {
@@ -208,12 +282,12 @@ function getStatusClass(status: string): string {
   @apply cursor-move;
 }
 
-.site-card.settings-mode:hover {
-  @apply scale-100;
+.site-card-header {
+  @apply flex items-start justify-between gap-3 mb-3;
 }
 
-.site-card-header {
-  @apply flex items-center justify-between mb-3;
+.site-main {
+  @apply flex items-center gap-3 min-w-0 flex-1;
 }
 
 .site-icon img {
@@ -253,11 +327,11 @@ function getStatusClass(status: string): string {
 }
 
 .site-info {
-  @apply space-y-2;
+  @apply min-w-0 flex-1;
 }
 
 .site-title {
-  @apply font-medium text-gray-900 dark:text-gray-100 text-lg truncate;
+  @apply min-w-0 mb-0 font-medium text-gray-900 dark:text-gray-100 text-lg truncate;
 }
 
 .scheme {
@@ -265,7 +339,7 @@ function getStatusClass(status: string): string {
 }
 
 .site-url {
-  @apply text-sm text-gray-600 dark:text-gray-400 truncate;
+  @apply mb-2 text-sm text-gray-600 dark:text-gray-400 truncate;
 }
 
 .url-parts {

@@ -26,6 +26,7 @@ type GenericListOptions struct {
 
 // Entity represents a generic configuration entity interface
 type Entity interface {
+	GetID() uint64
 	GetPath() string
 	GetNamespaceID() uint64
 	GetNamespace() *model.Namespace
@@ -41,7 +42,7 @@ type Paths struct {
 type StatusMapBuilder func(configFiles, enabledConfig []os.DirEntry) map[string]Status
 
 // Builder is a function type for building Config objects with custom logic
-type Builder func(fileName string, fileInfo os.FileInfo, status Status, namespaceID uint64, namespace *model.Namespace) Config
+type Builder func(fileName string, fileInfo os.FileInfo, status Status, index uint64, namespaceID uint64, namespace *model.Namespace) Config
 
 // FilterMatcher is a function type for custom filtering logic
 type FilterMatcher func(fileName string, status Status, namespaceID uint64, options *GenericListOptions) bool
@@ -62,12 +63,12 @@ func GetGenericConfigs[T Entity](
 	processor *GenericConfigProcessor,
 ) ([]Config, error) {
 	// Read configuration directories
-	configFiles, err := os.ReadDir(nginx.GetConfPath(processor.Paths.AvailableDir))
+	configFiles, err := nginx.ReadDir(nginx.GetConfPath(processor.Paths.AvailableDir))
 	if err != nil {
 		return nil, err
 	}
 
-	enabledConfig, err := os.ReadDir(nginx.GetConfPath(processor.Paths.EnabledDir))
+	enabledConfig, err := nginx.ReadDir(nginx.GetConfPath(processor.Paths.EnabledDir))
 	if err != nil {
 		return nil, err
 	}
@@ -114,10 +115,20 @@ func GetGenericConfigs[T Entity](
 
 		// Get environment group info from database
 		var namespaceID uint64
+		var index uint64
 		var namespace *model.Namespace
 		if entity, ok := entitiesMap[fileName]; ok {
+			index = entity.GetID()
 			namespaceID = entity.GetNamespaceID()
 			namespace = entity.GetNamespace()
+		}
+
+		// The local view (no namespace selected) lists what this node serves.
+		// Remote-deploy namespaces are served by their member nodes and have
+		// their own tab, so listing them here would show a status read from a
+		// local enabled directory they never use.
+		if options.NamespaceID == 0 && namespace.IsRemoteDeploy() {
+			continue
 		}
 
 		// Apply filters using custom logic
@@ -154,7 +165,7 @@ func GetGenericConfigs[T Entity](
 		}
 
 		// Build configuration using custom logic
-		configs = append(configs, processor.ConfigBuilder(fileName, fileInfo, status, namespaceID, namespace))
+		configs = append(configs, processor.ConfigBuilder(fileName, fileInfo, status, index, namespaceID, namespace))
 	}
 
 	// Sort and return
@@ -256,12 +267,14 @@ func SiteStatusMapBuilder(maintenanceSuffix string) StatusMapBuilder {
 
 		// Update enabled and maintenance status
 		for _, enabledSite := range enabledConfig {
-			name := enabledSite.Name()
+			// Strip the platform symlink suffix first (e.g. the trailing ".conf"
+			// Windows setups need), otherwise the maintenance suffix never matches.
+			name := nginx.GetConfNameBySymlinkName(enabledSite.Name())
 			if strings.HasSuffix(name, maintenanceSuffix) {
 				originalName := strings.TrimSuffix(name, maintenanceSuffix)
 				statusMap[originalName] = StatusMaintenance
 			} else {
-				statusMap[nginx.GetConfNameBySymlinkName(name)] = StatusEnabled
+				statusMap[name] = StatusEnabled
 			}
 		}
 
@@ -300,8 +313,9 @@ func FuzzyFilterMatcher(fileName string, status Status, namespaceID uint64, opti
 }
 
 // DefaultConfigBuilder provides basic config building logic
-func DefaultConfigBuilder(fileName string, fileInfo os.FileInfo, status Status, namespaceID uint64, namespace *model.Namespace) Config {
+func DefaultConfigBuilder(fileName string, fileInfo os.FileInfo, status Status, index uint64, namespaceID uint64, namespace *model.Namespace) Config {
 	return Config{
+		Index:       index,
 		Name:        fileName,
 		ModifiedAt:  fileInfo.ModTime(),
 		Size:        fileInfo.Size(),

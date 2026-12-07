@@ -2,6 +2,7 @@ package analytic
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"runtime"
 	"time"
@@ -14,7 +15,6 @@ import (
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/host"
 	"github.com/shirou/gopsutil/v4/load"
-	"github.com/spf13/cast"
 	"github.com/uozi-tech/cosy/logger"
 
 	"github.com/gin-gonic/gin"
@@ -22,6 +22,10 @@ import (
 )
 
 func Analytic(c *gin.Context) {
+	serveAnalytic(c, analytic.GetCPUUsage)
+}
+
+func serveAnalytic(c *gin.Context, sampleCPU func() (float64, float64, error)) {
 	var upGrader = websocket.Upgrader{
 		CheckOrigin: middleware.CheckWebSocketOrigin,
 	}
@@ -34,59 +38,105 @@ func Analytic(c *gin.Context) {
 
 	defer ws.Close()
 
-	peerGone := startWSKeepalive(ws)
+	// This handler only writes. The keepalive owns the reader so pongs are
+	// processed, and Done fires when the peer stops answering pings.
+	keepalive := helper.StartWebSocketKeepaliveReader(ws)
+	defer keepalive.Stop()
+	peerGone := keepalive.Done()
 
 	var stat Stat
+
+	// waitNext throttles the loop and reports whether it should keep running.
+	//
+	// Every error path has to go through it. A bare `continue` would spin this
+	// goroutine at full speed while flooding the log, and - because the
+	// cancellation check lives at the bottom of the loop - it would also never
+	// notice that the peer disconnected or that the process is shutting down,
+	// leaking one hot goroutine per dashboard connection.
+	waitNext := func() bool {
+		select {
+		case <-kernel.Context.Done():
+			logger.Debug("Analytic: Context cancelled, closing WebSocket")
+			return false
+		case <-peerGone:
+			logger.Debug("Analytic: peer disconnected, closing WebSocket")
+			return false
+		case <-time.After(1 * time.Second):
+			return true
+		}
+	}
 
 	for {
 		stat.Memory, err = analytic.GetMemoryStat()
 		if err != nil {
 			logger.Error(err)
+			if !waitNext() {
+				return
+			}
 			continue
 		}
 
-		cpuTimesBefore, _ := cpu.Times(false)
-		time.Sleep(1000 * time.Millisecond)
-		cpuTimesAfter, _ := cpu.Times(false)
-		threadNum := runtime.GOMAXPROCS(0)
-		cpuUserUsage := (cpuTimesAfter[0].User - cpuTimesBefore[0].User) / (float64(1000*threadNum) / 1000)
-		cpuSystemUsage := (cpuTimesAfter[0].System - cpuTimesBefore[0].System) / (float64(1000*threadNum) / 1000)
-
-		stat.CPU = CPUStat{
-			User:   cast.ToFloat64(fmt.Sprintf("%.2f", cpuUserUsage*100)),
-			System: cast.ToFloat64(fmt.Sprintf("%.2f", cpuSystemUsage*100)),
-			Idle:   cast.ToFloat64(fmt.Sprintf("%.2f", (1-cpuUserUsage-cpuSystemUsage)*100)),
-			Total:  cast.ToFloat64(fmt.Sprintf("%.2f", (cpuUserUsage+cpuSystemUsage)*100)),
-		}
-
-		stat.Uptime, err = host.Uptime()
+		cpuUserUsage, cpuTotalUsage, err := sampleCPU()
 		if err != nil {
 			logger.Error(err)
+			if !waitNext() {
+				return
+			}
+			continue
+		}
+
+		cpuUserUsage = math.Round(cpuUserUsage*100) / 100
+		cpuTotalUsage = math.Round(cpuTotalUsage*100) / 100
+		stat.CPU = CPUStat{
+			User: cpuUserUsage,
+			// Clients derive total usage from User + System, so include all
+			// remaining busy modes here (nice, IRQ and steal as well as system).
+			System: math.Round((cpuTotalUsage-cpuUserUsage)*100) / 100,
+			Idle:   math.Round((100-cpuTotalUsage)*100) / 100,
+			Total:  cpuTotalUsage,
+		}
+
+		stat.Uptime, err = analytic.Uptime()
+		if err != nil {
+			logger.Error(err)
+			if !waitNext() {
+				return
+			}
 			continue
 		}
 
 		stat.LoadAvg, err = load.Avg()
 		if err != nil {
 			logger.Error(err)
+			if !waitNext() {
+				return
+			}
 			continue
 		}
 
 		stat.Disk, err = analytic.GetDiskStat()
 		if err != nil {
 			logger.Error(err)
+			if !waitNext() {
+				return
+			}
 			continue
 		}
 
 		network, err := analytic.GetNetworkStat()
 		if err != nil {
 			logger.Error(err)
+			if !waitNext() {
+				return
+			}
 			continue
 		}
 
 		stat.Network = *network
+		stat.SampledAt = time.Now().UnixMilli()
 
 		// write
-		_ = ws.SetWriteDeadline(time.Now().Add(wsWriteWait))
+		_ = ws.SetWriteDeadline(time.Now().Add(helper.WebSocketWriteWait))
 		err = ws.WriteJSON(stat)
 		if err != nil {
 			if helper.IsUnexpectedWebsocketError(err) {
@@ -95,14 +145,8 @@ func Analytic(c *gin.Context) {
 			break
 		}
 
-		select {
-		case <-kernel.Context.Done():
-			logger.Debug("Analytic: Context cancelled, closing WebSocket")
+		if !waitNext() {
 			return
-		case <-peerGone:
-			logger.Debug("Analytic: peer disconnected, closing WebSocket")
-			return
-		case <-time.After(1 * time.Second):
 		}
 	}
 }
@@ -133,6 +177,9 @@ func GetAnalyticInit(c *gin.Context) {
 		logger.Error(err)
 		hostInfo = &host.InfoStat{}
 	}
+	if uptime, err := analytic.Uptime(); err == nil {
+		hostInfo.Uptime = uptime
+	}
 
 	switch hostInfo.Platform {
 	case "ubuntu":
@@ -147,8 +194,14 @@ func GetAnalyticInit(c *gin.Context) {
 		loadAvg = &load.AvgStat{}
 	}
 
+	ipAddresses, err := analytic.GetHostIPAddresses()
+	if err != nil {
+		logger.Error(err)
+	}
+
 	c.JSON(http.StatusOK, InitResp{
-		Host: hostInfo,
+		Host:        hostInfo,
+		IPAddresses: ipAddresses,
 		CPU: CPURecords{
 			Info:  cpuInfo,
 			User:  analytic.CpuUserRecord,
@@ -189,6 +242,9 @@ func GetNode(c *gin.Context) {
 	if err != nil {
 		logger.Error(err)
 		hostInfo = &host.InfoStat{}
+	}
+	if uptime, err := analytic.Uptime(); err == nil {
+		hostInfo.Uptime = uptime
 	}
 
 	switch hostInfo.Platform {

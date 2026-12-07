@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { KeyOutlined, LoadingOutlined, LockOutlined, UserOutlined } from '@ant-design/icons-vue'
+import type { FormInstance } from 'antdv-next'
+import type { AuthResponse } from '@/api/auth'
+import { KeyOutlined, LoadingOutlined, LockOutlined, UserOutlined } from '@antdv-next/icons'
 import { startAuthentication } from '@simplewebauthn/browser'
-import { Form } from 'ant-design-vue'
 import auth from '@/api/auth'
 import install from '@/api/install'
 import passkey from '@/api/passkey'
@@ -10,6 +11,7 @@ import ICP from '@/components/ICP'
 import SetLanguage from '@/components/SetLanguage'
 import SwitchAppearance from '@/components/SwitchAppearance'
 import Authorization from '@/components/TwoFA'
+import MFALogin from '@/components/TwoFA/MFALogin.vue'
 import gettext from '@/gettext'
 import { useSettingsStore, useUserStore } from '@/pinia'
 
@@ -21,6 +23,7 @@ const router = useRouter()
 const loading = ref(false)
 const { message } = useGlobalApp()
 const enabled2FA = ref(false)
+const mfaPreAuthId = ref('')
 
 // Debug data for development
 const debugData = computed(() => ({
@@ -82,15 +85,16 @@ const rulesRef = reactive({
   ],
 })
 
-const { validate, validateInfos, clearValidate } = Form.useForm(modelRef, rulesRef)
+const formRef = ref<FormInstance>()
 const userStore = useUserStore()
 const settingsStore = useSettingsStore()
 const { login, passkeyLogin } = userStore
-const { secureSessionId } = storeToRefs(userStore)
+const { setSecureSession } = userStore
 
 interface LoginSuccessOptions {
   token?: string
   secureSessionId?: string
+  secureSessionTTL?: number
   loginType?: 'normal' | 'passkey'
   passkeyRawId?: string
   showSuccessMessage?: boolean
@@ -119,7 +123,7 @@ async function handleLoginSuccess(options: LoginSuccessOptions = {}) {
   await nextTick()
 
   if (sessionId) {
-    secureSessionId.value = sessionId
+    setSecureSession(sessionId, options.secureSessionTTL)
   }
 
   await userStore.fetchShortToken()
@@ -137,12 +141,61 @@ async function handleLoginSuccess(options: LoginSuccessOptions = {}) {
     window.history.replaceState(null, '', newUrl)
   }
 
-  const next = (route.query?.next || '').toString() || '/'
-  await router.push(next)
+  const next = (route.query?.next || '').toString()
+  await router.push(next && next !== '/'
+    ? next
+    : '/dashboard/server')
 }
 
-function onSubmit() {
-  validate().then(async () => {
+function beginMFA(id: string) {
+  mfaPreAuthId.value = id
+  modelRef.password = ''
+  const next = route.query.next?.toString()
+  const params = next
+    ? `?next=${encodeURIComponent(next)}`
+    : ''
+  window.history.replaceState(null, '', `${window.location.pathname}#/login${params}`)
+}
+
+async function completeMFA(response: AuthResponse) {
+  await handleLoginSuccess({ token: response.token, secureSessionId: response.secure_session_id, secureSessionTTL: response.secure_session_ttl })
+}
+
+async function handleSSOResponse(response: AuthResponse) {
+  if (response.code === 197 && response.pre_auth_id)
+    beginMFA(response.pre_auth_id)
+  else if (response.token)
+    await completeMFA(response)
+}
+
+function cancelMFA() {
+  mfaPreAuthId.value = ''
+  modelRef.password = ''
+  void router.replace('/login')
+}
+
+async function onSubmit() {
+  if (loading.value)
+    return
+
+  modelRef.username = modelRef.username.trim()
+  modelRef.password = modelRef.password.trim()
+
+  if (!enabled2FA.value) {
+    if (!formRef.value)
+      return
+    try {
+      await formRef.value.validate()
+    }
+    catch {
+      return
+    }
+  }
+
+  if (loading.value)
+    return
+
+  try {
     loading.value = true
 
     await auth.login(modelRef.username, modelRef.password, passcode.value, recoveryCode.value).then(async r => {
@@ -151,31 +204,58 @@ function onSubmit() {
           await handleLoginSuccess({
             token: r.token,
             secureSessionId: r.secure_session_id,
+            secureSessionTTL: r.secure_session_ttl,
           })
+          break
+        case 197:
+          if (r.pre_auth_id)
+            beginMFA(r.pre_auth_id)
           break
         case 199:
           enabled2FA.value = true
           break
+        case 198: {
+          if (!r.pre_auth_id || !r.options?.publicKey)
+            throw new Error('Passkey pre-authentication response is incomplete')
+
+          const assertion = await startAuthentication({ optionsJSON: r.options.publicKey })
+          const verified = await auth.finish_passkey_pre_auth({
+            pre_auth_id: r.pre_auth_id,
+            options: assertion,
+          })
+          await handleLoginSuccess({
+            token: verified.token,
+            secureSessionId: verified.secure_session_id,
+            secureSessionTTL: verified.secure_session_ttl,
+            loginType: 'passkey',
+            passkeyRawId: assertion.rawId,
+          })
+          break
+        }
       }
     }).catch(e => {
       if (e.code === 4043) {
         refOTP.value?.clearInput()
       }
     })
+  }
+  finally {
     loading.value = false
-  })
+  }
 }
 
 const user = useUserStore()
 
 if (user.isLogin) {
-  const next = (route.query?.next || '').toString() || '/dashboard'
+  const next = (route.query?.next || '').toString()
 
-  router.push(next)
+  router.push(next && next !== '/'
+    ? next
+    : '/dashboard/server')
 }
 
 watch(() => gettext.current, () => {
-  clearValidate()
+  formRef.value?.clearValidate()
 })
 
 const has_casdoor = ref(false)
@@ -212,20 +292,36 @@ const searchParams = new URLSearchParams(window.location.search)
 const query = route.query
 const code = query?.code?.toString() ?? searchParams.get('code')
 const state = query?.state?.toString() ?? searchParams.get('state')
+const oidcToken = query?.oidc_token?.toString() ?? searchParams.get('oidc_token')
+const mfaTicket = query?.mfa_pre_auth?.toString() ?? searchParams.get('mfa_pre_auth')
+const ssoError = query?.sso_error?.toString() ?? searchParams.get('sso_error')
 
-if (code && state) {
+if (ssoError) {
+  message.error($gettext(ssoError))
+  if (window.location.search) {
+    const newUrl = window.location.pathname + window.location.hash
+    window.history.replaceState(null, '', newUrl)
+  }
+}
+
+if (mfaTicket) {
+  beginMFA(mfaTicket)
+}
+else if (oidcToken) {
+  loading.value = true
+  handleLoginSuccess({ token: oidcToken }).finally(() => {
+    loading.value = false
+  })
+}
+else if (code && state) {
   loading.value = true
   if (state.startsWith('nginx-ui-oidc_')) {
-    auth.oidc_login(code, state).then(async () => {
-      await handleLoginSuccess()
-    }).finally(() => {
+    auth.oidc_login(code, state).then(handleSSOResponse).finally(() => {
       loading.value = false
     })
   }
   else {
-    auth.casdoor_login(code, state).then(async () => {
-      await handleLoginSuccess()
-    }).finally(() => {
+    auth.casdoor_login(code, state).then(handleSSOResponse).finally(() => {
       loading.value = false
     })
   }
@@ -260,6 +356,7 @@ async function handlePasskeyLogin() {
       await handleLoginSuccess({
         token: r.token,
         secureSessionId: r.secure_session_id,
+        secureSessionTTL: r.secure_session_ttl,
         loginType: 'passkey',
         passkeyRawId: asseResp.rawId,
       })
@@ -290,62 +387,69 @@ async function handlePasskeyLogin() {
             </div>
           </div>
 
-          <AForm v-else id="components-form-demo-normal-login">
-            <template v-if="!enabled2FA">
-              <AFormItem v-bind="validateInfos.username">
-                <AInput
-                  v-model:value="modelRef.username"
-                  :placeholder="$gettext('Username')"
-                >
-                  <template #prefix>
-                    <UserOutlined style="color: rgba(0, 0, 0, 0.25)" />
-                  </template>
-                </AInput>
-              </AFormItem>
-              <AFormItem v-bind="validateInfos.password">
-                <AInputPassword
-                  v-model:value="modelRef.password"
-                  :placeholder="$gettext('Password')"
-                >
-                  <template #prefix>
-                    <LockOutlined style="color: rgba(0, 0, 0, 0.25)" />
-                  </template>
-                </AInputPassword>
-              </AFormItem>
-              <AButton
-                v-if="has_casdoor"
-                block
-                :loading="loading"
-                class="mb-5"
-                @click="loginWithCasdoor"
-              >
-                {{ $gettext('SSO Login') }}
-              </AButton>
-              <AButton
-                v-if="has_oidc"
-                block
-                :loading="loading"
-                class="mb-5"
-                @click="loginWithOIDC"
-              >
-                {{ $gettext('OIDC Login') }}
-              </AButton>
-            </template>
-            <div v-else>
-              <Authorization
-                ref="refOTP"
-                :two-f-a-status="{
-                  enabled: true,
-                  otp_status: true,
-                  passkey_status: false,
-                  recovery_codes_generated: true,
-                  recovery_codes_migration_required: false,
-                }"
-                @submit-o-t-p="handleOTPSubmit"
-              />
-            </div>
+          <!--
+            The two-factor step is rendered outside the credentials form on
+            purpose: the OTP component brings its own <form> element so that
+            password managers can discover the segmented code fields, and
+            nesting forms is invalid HTML.
+          -->
+          <MFALogin v-else-if="mfaPreAuthId" :pre-auth-id="mfaPreAuthId" @completed="completeMFA" @cancel="cancelMFA" />
 
-            <AFormItem v-if="!enabled2FA">
+          <div v-else-if="enabled2FA">
+            <Authorization
+              ref="refOTP"
+              :two-f-a-status="{
+                enabled: true,
+                otp_status: true,
+                passkey_status: false,
+                recovery_codes_generated: true,
+                recovery_codes_migration_required: false,
+              }"
+              @submit-o-t-p="handleOTPSubmit"
+            />
+          </div>
+
+          <AForm v-else id="components-form-demo-normal-login" ref="formRef" :model="modelRef" :rules="rulesRef">
+            <AFormItem name="username">
+              <AInput
+                v-model:value="modelRef.username"
+                :placeholder="$gettext('Username')"
+              >
+                <template #prefix>
+                  <UserOutlined style="color: rgba(0, 0, 0, 0.25)" />
+                </template>
+              </AInput>
+            </AFormItem>
+            <AFormItem name="password">
+              <AInputPassword
+                v-model:value="modelRef.password"
+                :placeholder="$gettext('Password')"
+              >
+                <template #prefix>
+                  <LockOutlined style="color: rgba(0, 0, 0, 0.25)" />
+                </template>
+              </AInputPassword>
+            </AFormItem>
+            <AButton
+              v-if="has_casdoor"
+              block
+              :loading="loading"
+              class="mb-5"
+              @click="loginWithCasdoor"
+            >
+              {{ $gettext('SSO Login') }}
+            </AButton>
+            <AButton
+              v-if="has_oidc"
+              block
+              :loading="loading"
+              class="mb-5"
+              @click="loginWithOIDC"
+            >
+              {{ $gettext('OIDC Login') }}
+            </AButton>
+
+            <AFormItem>
               <AButton
                 type="primary"
                 block
@@ -408,7 +512,7 @@ async function handlePasskeyLogin() {
             <div class="debug-item">
               <span class="debug-label">Quick Actions:</span>
               <div class="mt-2">
-                <ASpace direction="vertical" :size="8">
+                <ASpace orientation="vertical" :size="8">
                   <AButton size="small" block @click="toggleDebugLoading">
                     {{ (slotDebugData as any).loading ? 'Stop Loading' : 'Toggle Loading' }}
                   </AButton>
@@ -441,7 +545,11 @@ async function handlePasskeyLogin() {
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 100vh;
+  // min-height rather than a fixed height: when the form is taller than the
+  // viewport, a centred flex container pushes the overflow out of both ends and
+  // the page background stops covering it.
+  min-height: 100vh;
+  padding: 24px 0;
 
   .login-form {
     max-width: 420px;

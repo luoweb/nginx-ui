@@ -2,7 +2,7 @@
 import type { ProxyCacheConfig } from '@/api/ngx'
 
 const value = defineModel<ProxyCacheConfig>({
-  default: reactive({
+  default: () => ({
     enabled: false,
     path: '/var/cache/nginx/proxy_cache',
     levels: '1:2',
@@ -57,7 +57,15 @@ const sizeValues = reactive({
 })
 
 function initTimeValues() {
-  const timeFields = ['inactive', 'manager_sleep', 'manager_threshold', 'loader_sleep', 'loader_threshold', 'purger_sleep', 'purger_threshold']
+  const timeFields = [
+    'inactive',
+    'manager_sleep',
+    'manager_threshold',
+    'loader_sleep',
+    'loader_threshold',
+    'purger_sleep',
+    'purger_threshold',
+  ]
 
   timeFields.forEach(field => {
     const fieldValue = value.value[field]
@@ -176,7 +184,7 @@ initSizeValues()
             name="inactive"
             :help="$gettext('Cache items not accessed within this time will be removed')"
           >
-            <AInputGroup compact>
+            <ASpaceCompact class="w-full">
               <AInput
                 v-model:value="timeValues.inactive.value"
                 style="width: 65%"
@@ -189,7 +197,7 @@ initSizeValues()
                 :options="timeUnitOptions"
                 @change="updateTimeValue('inactive')"
               />
-            </AInputGroup>
+            </ASpaceCompact>
           </AFormItem>
         </ACol>
 
@@ -199,7 +207,7 @@ initSizeValues()
             name="max_size"
             :help="$gettext('Maximum total size of the cache')"
           >
-            <AInputGroup compact>
+            <ASpaceCompact class="w-full">
               <AInput
                 v-model:value="sizeValues.max_size.value"
                 style="width: 65%"
@@ -212,7 +220,7 @@ initSizeValues()
                 :options="sizeUnitOptions"
                 @change="updateSizeValue('max_size')"
               />
-            </AInputGroup>
+            </ASpaceCompact>
           </AFormItem>
         </ACol>
       </ARow>
@@ -224,7 +232,7 @@ initSizeValues()
             name="min_free"
             :help="$gettext('Minimum free space in the cache directory')"
           >
-            <AInputGroup compact>
+            <ASpaceCompact class="w-full">
               <AInput
                 v-model:value="sizeValues.min_free.value"
                 style="width: 65%"
@@ -237,7 +245,7 @@ initSizeValues()
                 :options="sizeUnitOptions"
                 @change="updateSizeValue('min_free')"
               />
-            </AInputGroup>
+            </ASpaceCompact>
           </AFormItem>
         </ACol>
       </ARow>
@@ -261,7 +269,7 @@ initSizeValues()
             name="manager_sleep"
             :help="$gettext('Sleep time between cache manager iterations')"
           >
-            <AInputGroup compact>
+            <ASpaceCompact class="w-full">
               <AInput
                 v-model:value="timeValues.manager_sleep.value"
                 style="width: 65%"
@@ -274,7 +282,7 @@ initSizeValues()
                 :options="timeUnitOptions"
                 @change="updateTimeValue('manager_sleep')"
               />
-            </AInputGroup>
+            </ASpaceCompact>
           </AFormItem>
         </ACol>
       </ARow>
@@ -286,7 +294,7 @@ initSizeValues()
             name="manager_threshold"
             :help="$gettext('Cache manager processing time threshold')"
           >
-            <AInputGroup compact>
+            <ASpaceCompact class="w-full">
               <AInput
                 v-model:value="timeValues.manager_threshold.value"
                 style="width: 65%"
@@ -299,7 +307,7 @@ initSizeValues()
                 :options="timeUnitOptions"
                 @change="updateTimeValue('manager_threshold')"
               />
-            </AInputGroup>
+            </ASpaceCompact>
           </AFormItem>
         </ACol>
       </ARow>
@@ -323,7 +331,7 @@ initSizeValues()
             name="loader_sleep"
             :help="$gettext('Sleep time between cache loader iterations')"
           >
-            <AInputGroup compact>
+            <ASpaceCompact class="w-full">
               <AInput
                 v-model:value="timeValues.loader_sleep.value"
                 style="width: 65%"
@@ -336,7 +344,7 @@ initSizeValues()
                 :options="timeUnitOptions"
                 @change="updateTimeValue('loader_sleep')"
               />
-            </AInputGroup>
+            </ASpaceCompact>
           </AFormItem>
         </ACol>
       </ARow>
@@ -348,7 +356,7 @@ initSizeValues()
             name="loader_threshold"
             :help="$gettext('Cache loader processing time threshold')"
           >
-            <AInputGroup compact>
+            <ASpaceCompact class="w-full">
               <AInput
                 v-model:value="timeValues.loader_threshold.value"
                 style="width: 65%"
@@ -361,7 +369,7 @@ initSizeValues()
                 :options="timeUnitOptions"
                 @change="updateTimeValue('loader_threshold')"
               />
-            </AInputGroup>
+            </ASpaceCompact>
           </AFormItem>
         </ACol>
       </ARow>
@@ -403,7 +411,7 @@ initSizeValues()
             name="purger_sleep"
             :help="$gettext('Sleep time between purger iterations')"
           >
-            <AInputGroup compact>
+            <ASpaceCompact class="w-full">
               <AInput
                 v-model:value="timeValues.purger_sleep.value"
                 style="width: 65%"
@@ -416,7 +424,7 @@ initSizeValues()
                 :options="timeUnitOptions"
                 @change="updateTimeValue('purger_sleep')"
               />
-            </AInputGroup>
+            </ASpaceCompact>
           </AFormItem>
         </ACol>
 
@@ -426,7 +434,7 @@ initSizeValues()
             name="purger_threshold"
             :help="$gettext('Purger processing time threshold')"
           >
-            <AInputGroup compact>
+            <ASpaceCompact class="w-full">
               <AInput
                 v-model:value="timeValues.purger_threshold.value"
                 style="width: 65%"
@@ -439,7 +447,7 @@ initSizeValues()
                 :options="timeUnitOptions"
                 @change="updateTimeValue('purger_threshold')"
               />
-            </AInputGroup>
+            </ASpaceCompact>
           </AFormItem>
         </ACol>
       </ARow> -->

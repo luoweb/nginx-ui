@@ -11,6 +11,18 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+func verifyCurrentPassword(c *gin.Context, password string) bool {
+	user := api.CurrentUser(c)
+	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"message": "Current password is invalid",
+		})
+		return false
+	}
+
+	return true
+}
+
 func GetCurrentUser(c *gin.Context) {
 	user := api.CurrentUser(c)
 	c.JSON(http.StatusOK, user)
@@ -28,7 +40,9 @@ func UpdateCurrentUser(c *gin.Context) {
 			user.Language = c.Model.Language
 
 			db := cosy.UseDB(c)
-			err := db.Where("id = ?", user.ID).Updates(user).Error
+			err := db.Where("id = ?", user.ID).Updates(&model.User{
+				Name: user.Name, Language: user.Language,
+			}).Error
 			if err != nil {
 				cosy.ErrHandler(c.Context, err)
 				return
@@ -42,7 +56,7 @@ func UpdateCurrentUser(c *gin.Context) {
 func UpdateCurrentUserPassword(c *gin.Context) {
 	var json struct {
 		OldPassword string `json:"old_password" binding:"required"`
-		NewPassword string `json:"new_password" binding:"required"`
+		NewPassword string `json:"new_password" binding:"required,max=72"`
 	}
 
 	if !cosy.BindAndValid(c, &json) {
@@ -50,8 +64,7 @@ func UpdateCurrentUserPassword(c *gin.Context) {
 	}
 
 	user := api.CurrentUser(c)
-	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(json.OldPassword)); err != nil {
-		cosy.ErrHandler(c, err)
+	if !verifyCurrentPassword(c, json.OldPassword) {
 		return
 	}
 

@@ -108,10 +108,9 @@ func executeAutoBackupTask(backupID uint64) {
 func RestartAutoBackupJobs() error {
 	logger.Info("Restarting auto backup jobs...")
 
+	// Remove all existing jobs. The lock must be released before re-adding,
+	// because addAutoBackupJob acquires it for every job.
 	autoBackupMu.Lock()
-	defer autoBackupMu.Unlock()
-
-	// Remove all existing jobs
 	for backupID, job := range autoBackupJobs {
 		err := s.RemoveJob(job.ID())
 		if err != nil {
@@ -119,6 +118,7 @@ func RestartAutoBackupJobs() error {
 		}
 	}
 	autoBackupJobs = make(map[uint64]gocron.Job)
+	autoBackupMu.Unlock()
 
 	// Re-add all enabled jobs
 	err := setupAutoBackupJobs(s)
@@ -133,6 +133,14 @@ func RestartAutoBackupJobs() error {
 // AddAutoBackupJob adds or updates an auto backup job (public API)
 func AddAutoBackupJob(backupID uint64, cronExpression string) error {
 	return addAutoBackupJob(s, backupID, cronExpression)
+}
+
+// HasAutoBackupJob reports whether an auto backup job is scheduled for the task.
+func HasAutoBackupJob(backupID uint64) bool {
+	autoBackupMu.RLock()
+	defer autoBackupMu.RUnlock()
+	_, exists := autoBackupJobs[backupID]
+	return exists
 }
 
 // RemoveAutoBackupJob removes an auto backup job (public API)

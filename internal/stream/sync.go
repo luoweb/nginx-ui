@@ -1,8 +1,10 @@
 package stream
 
 import (
+	"context"
 	"encoding/json"
 
+	"github.com/0xJacky/Nginx-UI/internal/nodeauth"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/query"
 	"github.com/gin-gonic/gin"
@@ -10,8 +12,15 @@ import (
 	"github.com/uozi-tech/cosy/logger"
 )
 
-// getSyncData returns the nodes that need to be synchronized by stream name and the post-sync action
-func getSyncData(name string) (nodes []*model.Node, postSyncAction string) {
+// getSyncData returns the nodes and namespace metadata that need to be synchronized by stream name.
+// A change that another node replicated here has no targets: the node where
+// it was made already fanned it out, and forwarding it again would loop.
+func getSyncData(ctx context.Context, name string) (nodes []*model.Node, postSyncAction, namespaceName string) {
+	if nodeauth.IsReplicated(ctx) {
+		logger.Infof("Skipping stream sync for a replicated change: stream=%q", name)
+		return
+	}
+
 	configFilePath, err := ResolveAvailablePath(name)
 	if err != nil {
 		logger.Error(err)
@@ -31,6 +40,7 @@ func getSyncData(name string) (nodes []*model.Node, postSyncAction string) {
 	if stream.Namespace != nil {
 		syncNodeIds = append(syncNodeIds, stream.Namespace.SyncNodeIds...)
 		postSyncAction = stream.Namespace.PostSyncAction
+		namespaceName = stream.Namespace.Name
 	}
 
 	n := query.Node
@@ -43,8 +53,8 @@ func getSyncData(name string) (nodes []*model.Node, postSyncAction string) {
 }
 
 // getSyncNodes returns the nodes that need to be synchronized by stream name (for backward compatibility)
-func getSyncNodes(name string) (nodes []*model.Node) {
-	nodes, _ = getSyncData(name)
+func getSyncNodes(ctx context.Context, name string) (nodes []*model.Node) {
+	nodes, _, _ = getSyncData(ctx, name)
 	return
 }
 
@@ -73,4 +83,9 @@ func NewSyncResult(node string, siteName string, resp *resty.Response) (s *SyncR
 func (s *SyncResult) SetNewName(name string) *SyncResult {
 	s.NewName = name
 	return s
+}
+
+// GetSyncNodes returns the nodes a stream is replicated to.
+func GetSyncNodes(name string) []*model.Node {
+	return getSyncNodes(context.Background(), name)
 }

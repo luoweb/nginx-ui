@@ -18,9 +18,11 @@ import (
 
 // RestoreResponse contains the response data for restore operation
 type RestoreResponse struct {
-	NginxUIRestored bool `json:"nginx_ui_restored"`
-	NginxRestored   bool `json:"nginx_restored"`
-	HashMatch       bool `json:"hash_match"`
+	NginxUIRestored bool                 `json:"nginx_ui_restored"`
+	NginxRestored   bool                 `json:"nginx_restored"`
+	HashMatch       bool                 `json:"hash_match"`
+	TrustLevel      backup.ManifestTrust `json:"trust_level"`
+	SkippedSettings []string             `json:"skipped_protected_settings"`
 }
 
 func uploadedBackupPath(tempDir string) string {
@@ -117,6 +119,12 @@ func RestoreBackup(c *gin.Context) {
 		defer os.RemoveAll(restoreDir)
 	}
 
+	finishRestore(c, restoreNginx, restoreNginxUI, result)
+}
+
+// finishRestore restarts what a restore replaced and answers with its
+// outcome. It is shared by the upload and the stored backup restore.
+func finishRestore(c *gin.Context, restoreNginx, restoreNginxUI bool, result backup.RestoreResult) {
 	if restoreNginx {
 		go func() {
 			time.Sleep(2 * time.Second)
@@ -141,5 +149,7 @@ func RestoreBackup(c *gin.Context) {
 		NginxUIRestored: result.NginxUIRestored,
 		NginxRestored:   result.NginxRestored,
 		HashMatch:       result.HashMatch,
+		TrustLevel:      result.TrustLevel,
+		SkippedSettings: result.SkippedSettings,
 	})
 }

@@ -24,9 +24,151 @@ import (
 )
 
 const passkeyTimeout = 30 * time.Second
+const currentPasswordHeader = "X-Current-Password"
+
+const (
+	passkeyRegistrationCachePrefix  = "passkey:registration:"
+	passkeyPreAuthCachePrefix       = "passkey:pre-auth:"
+	passkeyLoginCachePrefix         = "passkey:login:"
+	passkeySecureSessionCachePrefix = "passkey:secure-session:"
+)
 
 func buildCachePasskeyRegKey(id uint64) string {
-	return fmt.Sprintf("passkey-reg-%d", id)
+	return fmt.Sprintf("%s%d", passkeyRegistrationCachePrefix, id)
+}
+
+type passkeyPreAuthSession struct {
+	UserID      uint64
+	MFAVersion  uint64
+	SessionData *webauthn.SessionData
+}
+
+func buildPasskeyPreAuthKey(id string) string {
+	return passkeyPreAuthCachePrefix + id
+}
+
+func buildPasskeyLoginKey(id string) string {
+	return passkeyLoginCachePrefix + id
+}
+
+func buildPasskeySecureSessionKey(id string) string {
+	return passkeySecureSessionCachePrefix + id
+}
+
+func isCanonicalSessionID(sessionID string) bool {
+	parsed, err := uuid.Parse(sessionID)
+	return err == nil && parsed.String() == sessionID
+}
+
+func takeWebAuthnSession(sessionID string, buildKey func(string) string) (*webauthn.SessionData, bool) {
+	if !isCanonicalSessionID(sessionID) {
+		return nil, false
+	}
+
+	sessionValue, ok := cache.Take(buildKey(sessionID))
+	if !ok {
+		return nil, false
+	}
+
+	sessionData, ok := sessionValue.(*webauthn.SessionData)
+	return sessionData, ok && sessionData != nil
+}
+
+func takePasskeyRegistrationSession(userID uint64) (*webauthn.SessionData, bool) {
+	sessionValue, ok := cache.Take(buildCachePasskeyRegKey(userID))
+	if !ok {
+		return nil, false
+	}
+
+	sessionData, ok := sessionValue.(*webauthn.SessionData)
+	return sessionData, ok && sessionData != nil
+}
+
+func beginPasskeyPreAuthentication(c *gin.Context, currentUser *model.User) {
+	if !passkey.Enabled() {
+		cosy.ErrHandler(c, user.ErrWebAuthnNotConfigured)
+		return
+	}
+	options, sessionData, err := passkey.GetInstance().BeginLogin(currentUser)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+	preAuthID := uuid.NewString()
+	cache.Set(buildPasskeyPreAuthKey(preAuthID), &passkeyPreAuthSession{
+		UserID:      currentUser.ID,
+		MFAVersion:  currentUser.MFAVersion,
+		SessionData: sessionData,
+	}, passkeyTimeout)
+	c.JSON(http.StatusOK, LoginResponse{
+		Code:      PasskeyRequired,
+		Message:   "Passkey verification is required",
+		PreAuthID: preAuthID,
+		Options:   options,
+	})
+}
+
+func FinishPasskeyPreAuthentication(c *gin.Context) {
+	if !passkey.Enabled() {
+		cosy.ErrHandler(c, user.ErrWebAuthnNotConfigured)
+		return
+	}
+	preAuthID := strings.TrimSpace(c.GetHeader("X-Passkey-Pre-Auth-ID"))
+	session, ok := takePasskeyPreAuthSession(preAuthID)
+	if !ok {
+		cosy.ErrHandler(c, user.ErrSessionNotFound)
+		return
+	}
+	userQuery := query.User
+	currentUser, err := userQuery.FirstByID(session.UserID)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+	if currentUser.MFAVersion != session.MFAVersion {
+		cosy.ErrHandler(c, user.ErrSessionNotFound)
+		return
+	}
+	credential, err := passkey.GetInstance().FinishLogin(currentUser, *session.SessionData, c.Request)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+	rawID := strings.TrimRight(base64.StdEncoding.EncodeToString(credential.ID), "=")
+	passkeyQuery := query.Passkey
+	_, _ = passkeyQuery.Where(
+		passkeyQuery.UserID.Eq(currentUser.ID),
+		passkeyQuery.RawID.Eq(rawID),
+	).Updates(&model.Passkey{LastUsedAt: time.Now().Unix()})
+
+	token, err := user.IssueLoginToken(currentUser, user.LoginProofPasskey)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+	user.ClearBanIP(c.ClientIP())
+	secureSessionID := user.SetSecureSessionID(currentUser.ID, currentUser.MFAVersion)
+	middleware.EnsureSecureSessionCookie(c)
+	c.JSON(http.StatusOK, LoginResponse{
+		Code:               LoginSuccess,
+		Message:            "ok",
+		AccessTokenPayload: token,
+		SecureSessionID:    secureSessionID,
+		SecureSessionTTL:   int(user.SecureSessionDuration().Seconds()),
+	})
+}
+
+func takePasskeyPreAuthSession(preAuthID string) (*passkeyPreAuthSession, bool) {
+	if !isCanonicalSessionID(preAuthID) {
+		return nil, false
+	}
+	key := buildPasskeyPreAuthKey(preAuthID)
+	sessionValue, ok := cache.Take(key)
+	if !ok {
+		return nil, false
+	}
+	session, ok := sessionValue.(*passkeyPreAuthSession)
+	return session, ok && session != nil && session.SessionData != nil
 }
 
 func GetPasskeyConfigStatus(c *gin.Context) {
@@ -36,6 +178,10 @@ func GetPasskeyConfigStatus(c *gin.Context) {
 }
 
 func BeginPasskeyRegistration(c *gin.Context) {
+	if !verifyCurrentPassword(c, c.GetHeader(currentPasswordHeader)) {
+		return
+	}
+
 	u := api.CurrentUser(c)
 
 	webauthnInstance := passkey.GetInstance()
@@ -46,36 +192,42 @@ func BeginPasskeyRegistration(c *gin.Context) {
 		return
 	}
 	cache.Set(buildCachePasskeyRegKey(u.ID), sessionData, passkeyTimeout)
+	cache.Set(buildCachePasskeyRegKey(u.ID)+":version", u.MFAVersion, passkeyTimeout)
 
 	c.JSON(http.StatusOK, options.Response)
 }
 
 func FinishPasskeyRegistration(c *gin.Context) {
 	cUser := api.CurrentUser(c)
+	unlock := user.LockMFA(cUser.ID)
+	defer unlock()
+	version, _ := cache.Take(buildCachePasskeyRegKey(cUser.ID) + ":version")
+	if version != cUser.MFAVersion && !(version == nil && cUser.MFAVersion == 0) {
+		cosy.ErrHandler(c, user.ErrSessionNotFound)
+		return
+	}
 	webauthnInstance := passkey.GetInstance()
-	sessionDataBytes, ok := cache.Get(buildCachePasskeyRegKey(cUser.ID))
+	sessionData, ok := takePasskeyRegistrationSession(cUser.ID)
 	if !ok {
 		cosy.ErrHandler(c, user.ErrSessionNotFound)
 		return
 	}
 
-	sessionData := sessionDataBytes.(*webauthn.SessionData)
 	credential, err := webauthnInstance.FinishRegistration(cUser, *sessionData, c.Request)
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
 	}
-	cache.Del(buildCachePasskeyRegKey(cUser.ID))
-
 	rawId := strings.TrimRight(base64.StdEncoding.EncodeToString(credential.ID), "=")
 	passkeyName := c.Query("name")
-	p := query.Passkey
-	err = p.Create(&model.Passkey{
-		UserID:     cUser.ID,
-		Name:       passkeyName,
-		RawID:      rawId,
-		Credential: credential,
-		LastUsedAt: time.Now().Unix(),
+	err = user.SaveMFACredentials(cUser, func(tx *gorm.DB) error {
+		return tx.Create(&model.Passkey{
+			UserID:     cUser.ID,
+			Name:       passkeyName,
+			RawID:      rawId,
+			Credential: credential,
+			LastUsedAt: time.Now().Unix(),
+		}).Error
 	})
 	if err != nil {
 		cosy.ErrHandler(c, err)
@@ -99,7 +251,7 @@ func BeginPasskeyLogin(c *gin.Context) {
 		return
 	}
 	sessionID := uuid.NewString()
-	cache.Set(sessionID, sessionData, passkeyTimeout)
+	cache.Set(buildPasskeyLoginKey(sessionID), sessionData, passkeyTimeout)
 
 	c.JSON(http.StatusOK, gin.H{
 		"session_id": sessionID,
@@ -112,14 +264,13 @@ func FinishPasskeyLogin(c *gin.Context) {
 		cosy.ErrHandler(c, user.ErrWebAuthnNotConfigured)
 		return
 	}
-	sessionId := c.GetHeader("X-Passkey-Session-ID")
-	sessionDataBytes, ok := cache.Get(sessionId)
+	sessionID := c.GetHeader("X-Passkey-Session-ID")
+	sessionData, ok := takeWebAuthnSession(sessionID, buildPasskeyLoginKey)
 	if !ok {
 		cosy.ErrHandler(c, user.ErrSessionNotFound)
 		return
 	}
 	webauthnInstance := passkey.GetInstance()
-	sessionData := sessionDataBytes.(*webauthn.SessionData)
 	var outUser *model.User
 	_, err := webauthnInstance.FinishDiscoverableLogin(
 		func(rawID, userHandle []byte) (user webauthn.User, err error) {
@@ -140,13 +291,11 @@ func FinishPasskeyLogin(c *gin.Context) {
 		return
 	}
 
-	b := query.BanIP
-	clientIP := c.ClientIP()
 	// login success, clear banned record
-	_, _ = b.Where(b.IP.Eq(clientIP)).Delete()
+	user.ClearBanIP(c.ClientIP())
 
 	logger.Info("[User Login]", outUser.Name)
-	token, err := user.GenerateJWT(outUser)
+	token, err := user.IssueLoginToken(outUser, user.LoginProofPasskey)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, LoginResponse{
 			Message: err.Error(),
@@ -154,7 +303,7 @@ func FinishPasskeyLogin(c *gin.Context) {
 		return
 	}
 
-	secureSessionID := user.SetSecureSessionID(outUser.ID)
+	secureSessionID := user.SetSecureSessionID(outUser.ID, outUser.MFAVersion)
 
 	middleware.EnsureSecureSessionCookie(c)
 
@@ -163,6 +312,7 @@ func FinishPasskeyLogin(c *gin.Context) {
 		Message:            "ok",
 		AccessTokenPayload: token,
 		SecureSessionID:    secureSessionID,
+		SecureSessionTTL:   int(user.SecureSessionDuration().Seconds()),
 	})
 }
 
@@ -194,8 +344,18 @@ func UpdatePasskey(c *gin.Context) {
 
 func DeletePasskey(c *gin.Context) {
 	u := api.CurrentUser(c)
-	cosy.Core[model.Passkey](c).
-		GormScope(func(tx *gorm.DB) *gorm.DB {
-			return tx.Where("user_id", u.ID)
-		}).PermanentlyDelete()
+	id := c.Param("id")
+	err := user.ChangeMFA(u.ID, func(tx *gorm.DB, current *model.User) error {
+		var credential model.Passkey
+		if err := tx.Where("id = ? AND user_id = ?", id, current.ID).First(&credential).Error; err != nil {
+			return err
+		}
+		return tx.Unscoped().Delete(&credential).Error
+	}, u.MFAVersion)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+	user.InvalidateUserCache(u.ID)
+	c.JSON(http.StatusOK, gin.H{"message": "ok"})
 }

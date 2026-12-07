@@ -12,10 +12,11 @@ import (
 type ProxyTarget struct {
 	Host       string `json:"host"`
 	Port       string `json:"port"`
-	Type       string `json:"type"`        // "proxy_pass", "grpc_pass" or "upstream"
-	Resolver   string `json:"resolver"`    // DNS resolver address (e.g., "127.0.0.1:8600")
-	IsConsul   bool   `json:"is_consul"`   // Whether this is a consul service discovery target
-	ServiceURL string `json:"service_url"` // Full service URL for consul (e.g., "service.consul service=redacted-net resolve")
+	Type       string `json:"type"`             // "proxy_pass", "grpc_pass" or "upstream"
+	Scheme     string `json:"scheme,omitempty"` // Transport scheme when it is explicit in the pass directive
+	Resolver   string `json:"resolver"`         // DNS resolver address (e.g., "127.0.0.1:8600")
+	IsConsul   bool   `json:"is_consul"`        // Whether this is a consul service discovery target
+	ServiceURL string `json:"service_url"`      // Full service URL for consul (e.g., "service.consul service=redacted-net resolve")
 }
 
 // TheUpstreamContext contains upstream-level configuration
@@ -40,6 +41,11 @@ func ParseProxyTargetsFromRawContent(content string) []ProxyTarget {
 func ParseProxyTargetsAndUpstreamsFromRawContent(content string) *ParseResult {
 	var targets []ProxyTarget
 	upstreams := make(map[string][]ProxyTarget)
+	upstreamSchemes := make(map[string]string)
+
+	// The patterns below read one directive per line, so put every directive on
+	// its own line first ("location / { proxy_pass http://app; }" is valid nginx).
+	content = splitDirectives(content)
 
 	// First, collect all upstream names and their contexts
 	// Also collect literal variable assignments from `set $var value;`
@@ -117,6 +123,8 @@ func ParseProxyTargetsAndUpstreamsFromRawContent(content string) *ParseResult {
 				if target.Host != "" {
 					targets = append(targets, target)
 				}
+			} else if target := parseProxyPassURL(proxyPassURL, "proxy_pass"); target.Host != "" {
+				upstreamSchemes[target.Host] = mergeProbeScheme(upstreamSchemes[target.Host], target.Scheme)
 			}
 		}
 	}
@@ -141,8 +149,33 @@ func ParseProxyTargetsAndUpstreamsFromRawContent(content string) *ParseResult {
 				if target.Host != "" {
 					targets = append(targets, target)
 				}
+			} else if target := parseProxyPassURL(grpcPassURL, "grpc_pass"); target.Host != "" {
+				upstreamSchemes[target.Host] = mergeProbeScheme(upstreamSchemes[target.Host], target.Scheme)
 			}
 		}
+	}
+
+	serverSchemes := make(map[string]string)
+	for passHost, scheme := range upstreamSchemes {
+		upstreamName, exists := findUpstreamName(upstreams, passHost)
+		if !exists {
+			continue
+		}
+		servers := upstreams[upstreamName]
+		for i := range servers {
+			servers[i].Scheme = mergeProbeScheme(servers[i].Scheme, scheme)
+			socket := formatSocketAddress(servers[i].Host, servers[i].Port)
+			serverSchemes[socket] = mergeProbeScheme(serverSchemes[socket], scheme)
+		}
+		upstreams[upstreamName] = servers
+	}
+
+	for i := range targets {
+		if targets[i].Type != "upstream" {
+			continue
+		}
+		socket := formatSocketAddress(targets[i].Host, targets[i].Port)
+		targets[i].Scheme = mergeProbeScheme(targets[i].Scheme, serverSchemes[socket])
 	}
 
 	return &ParseResult{
@@ -162,6 +195,19 @@ func parseProxyPassURL(passURL, passType string) ProxyTarget {
 
 	// Handle HTTP/HTTPS/gRPC URLs (e.g., "http://backend", "grpc://backend")
 	if strings.HasPrefix(passURL, "http://") || strings.HasPrefix(passURL, "https://") || strings.HasPrefix(passURL, "grpc://") || strings.HasPrefix(passURL, "grpcs://") {
+		// nginx ends an inline socket path at the next colon ("http://unix:/run/app.sock:/uri"),
+		// and url.Parse would read it as host "unix" on the default port.
+		_, rest, _ := strings.Cut(passURL, "://")
+		if path, ok := strings.CutPrefix(rest, "unix:"); ok {
+			path, _, _ = strings.Cut(path, ":")
+			if path == "" {
+				return ProxyTarget{}
+			}
+			target := parseAddressOnly("unix:" + path)
+			target.Type = passType
+			return target
+		}
+
 		if parsedURL, err := url.Parse(passURL); err == nil {
 			host := parsedURL.Hostname()
 			port := parsedURL.Port()
@@ -186,9 +232,10 @@ func parseProxyPassURL(passURL, passType string) ProxyTarget {
 			}
 
 			return ProxyTarget{
-				Host: host,
-				Port: port,
-				Type: passType,
+				Host:   host,
+				Port:   port,
+				Type:   passType,
+				Scheme: parsedURL.Scheme,
 			}
 		}
 	}
@@ -207,6 +254,23 @@ func parseProxyPassURL(passURL, passType string) ProxyTarget {
 	}
 
 	return ProxyTarget{}
+}
+
+// SocketAddress returns the key the availability results use for an upstream
+// `server` directive. server is what follows `server` as written: the address
+// alone or followed by its parameters, for example "web.internal",
+// "10.0.0.1:8080 weight=2" or "[::1]". It goes through the same parsing the
+// config scanner registers targets with, so a server without a port gets the
+// port 80 the checker probes ("web.internal" -> "web.internal:80", "[::1]" ->
+// "[::1]:80"), a unix socket keeps its spelling ("unix:/run/app.sock") and a
+// service discovery entry gets its dynamic key. It returns "" for a server
+// the scanner never registers, such as one built from nginx variables.
+func SocketAddress(server string) string {
+	target := parseServerAddress(server, "upstream", nil)
+	if target.Host == "" {
+		return ""
+	}
+	return formatSocketAddress(target.Host, target.Port)
 }
 
 // parseServerAddress parses upstream server address with upstream context
@@ -333,7 +397,7 @@ func parseAddressOnly(addr string) ProxyTarget {
 
 // deduplicateTargets removes duplicate proxy targets
 func deduplicateTargets(targets []ProxyTarget) []ProxyTarget {
-	seen := make(map[string]bool)
+	seen := make(map[string]int)
 	var result []ProxyTarget
 
 	for _, target := range targets {
@@ -345,13 +409,59 @@ func deduplicateTargets(targets []ProxyTarget) []ProxyTarget {
 			key += ":consul:" + target.ServiceURL
 		}
 
-		if !seen[key] {
-			seen[key] = true
-			result = append(result, target)
+		if index, exists := seen[key]; exists {
+			result[index].Scheme = mergeProbeScheme(result[index].Scheme, target.Scheme)
+			continue
 		}
+
+		seen[key] = len(result)
+		result = append(result, target)
 	}
 
 	return result
+}
+
+func mergeProbeScheme(current, candidate string) string {
+	if isTLSProbeScheme(candidate) {
+		return candidate
+	}
+	if current != "" {
+		return current
+	}
+	return candidate
+}
+
+func isTLSProbeScheme(scheme string) bool {
+	return scheme == "https" || scheme == "grpcs"
+}
+
+// hasUpstreamName reports whether name is one of the upstream names. nginx
+// compares them without regard to case (ngx_http_upstream_add), so
+// "proxy_pass http://Backend" uses the upstream declared as "backend".
+func hasUpstreamName(names map[string]bool, name string) bool {
+	if names[name] {
+		return true
+	}
+	for candidate := range names {
+		if strings.EqualFold(candidate, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// findUpstreamName returns the name an upstream was declared with that nginx
+// treats as name, comparing without regard to case like hasUpstreamName.
+func findUpstreamName(upstreams map[string][]ProxyTarget, name string) (string, bool) {
+	if _, ok := upstreams[name]; ok {
+		return name, true
+	}
+	for candidate := range upstreams {
+		if strings.EqualFold(candidate, name) {
+			return candidate, true
+		}
+	}
+	return "", false
 }
 
 // isUpstreamReference checks if a proxy_pass or grpc_pass URL references an upstream block
@@ -371,7 +481,7 @@ func isUpstreamReference(passURL string, upstreamNames map[string]bool) bool {
 		if parsedURL, err := url.Parse(schemeAndHost); err == nil {
 			hostname := parsedURL.Hostname()
 			// Check if the hostname matches any upstream name
-			return upstreamNames[hostname]
+			return hasUpstreamName(upstreamNames, hostname)
 		} else {
 			// Fallback: manually extract hostname for URLs with variables
 			// Remove scheme prefix
@@ -398,17 +508,77 @@ func isUpstreamReference(passURL string, upstreamNames map[string]bool) bool {
 				hostname = hostname[:dollarIndex]
 			}
 
-			return upstreamNames[hostname]
+			return hasUpstreamName(upstreamNames, hostname)
 		}
 	}
 
 	// For stream module, proxy_pass/grpc_pass can directly reference upstream name without protocol
 	// Check if the pass value directly matches an upstream name
 	if !strings.Contains(passURL, "://") && !strings.Contains(passURL, ":") {
-		return upstreamNames[passURL]
+		return hasUpstreamName(upstreamNames, passURL)
 	}
 
 	return false
+}
+
+// splitDirectives drops nginx comments and starts a new line after every ";",
+// "{" and "}", so each directive starts its own line. Like nginx, it reads "#"
+// as a comment only where a token starts and outside quotes, so "a#b" and
+// "\"#\"" are kept. Quoted text and "${name}" are copied as they are.
+func splitDirectives(content string) string {
+	var b strings.Builder
+	b.Grow(len(content))
+	var quote byte
+	tokenStart := true
+	for i := 0; i < len(content); i++ {
+		c := content[i]
+		if quote != 0 {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(content) {
+				i++
+				b.WriteByte(content[i])
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '#':
+			if tokenStart {
+				for i+1 < len(content) && content[i+1] != '\n' {
+					i++
+				}
+				continue
+			}
+		case '"', '\'':
+			if tokenStart {
+				quote = c
+			}
+		case '\\':
+			b.WriteByte(c)
+			if i+1 < len(content) {
+				i++
+				b.WriteByte(content[i])
+			}
+			tokenStart = false
+			continue
+		}
+		b.WriteByte(c)
+		switch {
+		// "${name}" is a variable, not a block.
+		case c == '{' && i > 0 && content[i-1] == '$':
+			tokenStart = false
+		// Inside a token, "}" is a plain character, as in nginx.
+		case c == ';' || c == '{' || (c == '}' && tokenStart):
+			b.WriteByte('\n')
+			tokenStart = true
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			tokenStart = true
+		default:
+			tokenStart = false
+		}
+	}
+	return b.String()
 }
 
 // extractLiteralSetVariables parses `set $var value;` directives from the entire content and

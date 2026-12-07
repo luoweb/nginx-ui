@@ -2,11 +2,9 @@ package indexer
 
 import (
 	"context"
-	"runtime"
 	"time"
 
-	"github.com/blevesearch/bleve/v2"
-	"github.com/blevesearch/bleve/v2/mapping"
+	"github.com/0xJacky/Nginx-UI/internal/cgroup"
 )
 
 // IndexStatus represents different states of log indexing
@@ -51,62 +49,164 @@ type Config struct {
 	BatchSize            int           `json:"batch_size"`
 	FlushInterval        time.Duration `json:"flush_interval"`
 	MaxQueueSize         int           `json:"max_queue_size"`
-	EnableCompression    bool          `json:"enable_compression"`
-	MemoryQuota          int64         `json:"memory_quota"`           // Memory limit in bytes
-	MaxSegmentSize       int64         `json:"max_segment_size"`       // Maximum segment size
-	OptimizeInterval     time.Duration `json:"optimize_interval"`      // Auto-optimization interval
+	EnableCompression    bool          `json:"enable_compression"` // Deprecated: Scorch/Zap compression is always enabled
+	MemoryQuota          int64         `json:"memory_quota"`       // Maximum estimated heap Bleve may hold for queued and in-flight batches; also caps each batch
+	MaxSegmentSize       int64         `json:"max_segment_size"`   // Maximum Scorch in-memory merge input per persister worker
+	OptimizeInterval     time.Duration `json:"optimize_interval"`  // Auto-optimization interval
 	EnableMetrics        bool          `json:"enable_metrics"`
 	FileGroupConcurrency int           `json:"file_group_concurrency"` // Max concurrent files within a log group (0 = use WorkerCount)
 }
 
-// DefaultIndexerConfig returns default indexer configuration with processor optimization
-func DefaultIndexerConfig() *Config {
-	maxProcs := runtime.GOMAXPROCS(0)
+// Absolute ceilings for the derived defaults.
+//
+// Indexing throughput is bounded by Bleve/Scorch segment building and disk I/O
+// long before it is bounded by parse parallelism, so scaling these linearly
+// with the CPU count only multiplies peak memory. The caps keep a 64-core host
+// from opening dozens of buffered batches at once.
+const (
+	maxDefaultWorkerCount          = 8
+	maxDefaultFileGroupConcurrency = 4
 
-	// Dynamically scale batch size based on CPU cores
-	// Significantly increased batch sizes to maximize frontend indexing throughput
-	baseBatchSize := 15000
-	if maxProcs >= 16 {
-		baseBatchSize = 25000 // High-core systems (16+ cores) - maximum throughput
-	} else if maxProcs >= 8 {
-		baseBatchSize = 20000 // Mid-range systems (8-15 cores) - high throughput
-	} else if maxProcs >= 4 {
-		baseBatchSize = 18000 // Standard systems (4-7 cores) - good throughput
-	}
+	// minIndexMemoryQuota / maxIndexMemoryQuota bound the derived memory quota.
+	minIndexMemoryQuota = int64(64 * 1024 * 1024)
+	maxIndexMemoryQuota = int64(1024 * 1024 * 1024)
+
+	// indexMemoryQuotaFraction is the share of the container memory budget the
+	// indexer may retain for queued and in-flight batches.
+	//
+	// The resident cost is about twice the quota: with the default GOGC the
+	// heap grows to double what is live before a collection finishes, and on
+	// a fraction of a CPU the collector falls behind enough to use all of it.
+	// An eighth therefore keeps indexing to roughly a quarter of the machine.
+	indexMemoryQuotaFraction = 8
+)
+
+// availableCPUs reports the CPU budget used to size the indexer, and
+// availableMemory the memory budget.
+//
+// They deliberately do not use runtime.GOMAXPROCS / total RAM directly: inside
+// an LXC or Docker container the affinity mask still lists every host CPU while
+// the cgroup bandwidth controller throttles the process to a fraction of one,
+// so the host numbers overestimate the real budget by an order of magnitude.
+//
+// Both are variables so tests can simulate a constrained container.
+var (
+	availableCPUs   = cgroup.AvailableCPUs
+	availableMemory = cgroup.AvailableMemory
+)
+
+// DefaultIndexerConfig returns default indexer configuration sized from the
+// CPU and memory budget this process is actually allowed to use.
+func DefaultIndexerConfig() *Config {
+	cpus := availableCPUs()
+
+	baseBatchSize := ParseBatchSize()
 
 	// Derive conservative, CPU-aware defaults to avoid oversubscribing small machines.
-	// Treat GOMAXPROCS as the upper bound for CPU-bound worker concurrency.
-	workerCount := maxProcs
-	if workerCount < 2 {
-		workerCount = 2
+	workerCount := clampInt(cpus, 2, maxDefaultWorkerCount)
+
+	// Every file indexed at the same time holds its parse batches and a block
+	// being built, about 80 MB at the largest batch size, so the memory budget
+	// decides how many run at once, never more than half the usable CPUs.
+	// One file indexes about a million lines a second, so a single one is
+	// rarely the bottleneck.
+	fileGroupConcurrency := clampInt(cpus/2, 1, maxDefaultFileGroupConcurrency)
+	if available, ok := availableMemory(); !ok || available < 4<<30 {
+		fileGroupConcurrency = 1
+	} else {
+		fileGroupConcurrency = min(fileGroupConcurrency, 2)
 	}
 
-	// Limit file-level concurrency to at most half of the logical CPUs by default.
-	fileGroupConcurrency := maxProcs / 2
-	if fileGroupConcurrency < 2 {
-		fileGroupConcurrency = 2
+	shardCount := 1
+	if cpus >= 8 {
+		shardCount = 2
 	}
 
 	return &Config{
 		IndexPath:            "./log-index",
-		ShardCount:           max(4, maxProcs/2), // Scale shards with CPU cores
-		WorkerCount:          workerCount,        // One worker per logical CPU by default (min 2)
-		BatchSize:            baseBatchSize,      // Dynamically scaled based on CPU cores
+		ShardCount:           shardCount,
+		WorkerCount:          workerCount,   // One worker per usable CPU, capped (min 2)
+		BatchSize:            baseBatchSize, // Sized from the memory budget
 		FlushInterval:        5 * time.Second,
-		MaxQueueSize:         baseBatchSize * 10, // Scale queue with batch size
+		MaxQueueSize:         max(4, workerCount*2),
 		EnableCompression:    true,
-		MemoryQuota:          1024 * 1024 * 1024,         // 1GB
-		MaxSegmentSize:       64 * 1024 * 1024,           // 64MB
+		MemoryQuota:          DefaultMemoryQuota(),
+		MaxSegmentSize:       64 * 1024 * 1024, // 64MB
 		OptimizeInterval:     30 * time.Minute,
 		EnableMetrics:        true,
-		FileGroupConcurrency: fileGroupConcurrency, // Default: up to 50% of logical CPUs for file-level parallelism
+		FileGroupConcurrency: fileGroupConcurrency, // Default: up to 50% of usable CPUs, capped
 	}
+}
+
+// ParseBatchSize is how many lines the parser hands over at once, sized from
+// the memory budget the way the log analytics plugins size theirs: a parsed
+// line costs about a kilobyte until its block is encoded, and every file being
+// indexed holds one batch per parse worker.
+func ParseBatchSize() int {
+	available, ok := availableMemory()
+	switch {
+	case !ok || available <= 0:
+		return 2000
+	case available < 1<<30:
+		return 1000
+	case available < 4<<30:
+		return 2000
+	default:
+		return 5000
+	}
+}
+
+// TextScanParallelism is how many blocks a free-text query scans at once.
+// Each holds a block's decompressed lines, about 15 MB at 64k lines.
+func TextScanParallelism() int {
+	available, ok := availableMemory()
+	switch {
+	case !ok || available < 2<<30:
+		return 2
+	case available < 8<<30:
+		return 4
+	default:
+		return 8
+	}
+}
+
+// DefaultMemoryQuota derives the indexer memory quota from the cgroup memory
+// limit, falling back to the historical 1GB budget when no limit is visible.
+//
+// The quota is the backpressure valve for indexing: IndexDocuments blocks until
+// the estimated size of a batch fits, so a quota that ignores a small container
+// lets every concurrent parse pipeline queue its batch and pushes the process
+// straight into the OOM killer.
+func DefaultMemoryQuota() int64 {
+	available, ok := availableMemory()
+	if !ok || available <= 0 {
+		return maxIndexMemoryQuota
+	}
+
+	quota := available / indexMemoryQuotaFraction
+	if quota < minIndexMemoryQuota {
+		quota = minIndexMemoryQuota
+	}
+	if quota > maxIndexMemoryQuota {
+		quota = maxIndexMemoryQuota
+	}
+	return quota
+}
+
+func clampInt(value, minValue, maxValue int) int {
+	if value < minValue {
+		return minValue
+	}
+	if value > maxValue {
+		return maxValue
+	}
+	return value
 }
 
 // GetConfig returns configuration optimized for specific scenarios
 func GetConfig(scenario string) *Config {
 	base := DefaultIndexerConfig()
-	maxProcs := runtime.GOMAXPROCS(0)
+	maxProcs := availableCPUs()
 
 	switch scenario {
 	case "high_throughput":
@@ -115,13 +215,10 @@ func GetConfig(scenario string) *Config {
 		base.WorkerCount = maxProcs * 4 // Aggressive worker scaling for I/O-bound operations
 		if maxProcs >= 16 {
 			base.BatchSize = 5000 // Very large batches for 16+ cores
-			base.MaxQueueSize = 50000
 		} else if maxProcs >= 8 {
 			base.BatchSize = 4000 // Large batches for 8+ cores
-			base.MaxQueueSize = 40000
 		} else {
 			base.BatchSize = 3000 // Standard high-throughput batch size
-			base.MaxQueueSize = 30000
 		}
 		base.FlushInterval = 10 * time.Second
 
@@ -129,7 +226,6 @@ func GetConfig(scenario string) *Config {
 		// Minimize latency with reasonable throughput
 		base.WorkerCount = int(float64(maxProcs) * 1.5)
 		base.BatchSize = 500
-		base.MaxQueueSize = 10000
 		base.FlushInterval = 2 * time.Second
 
 	case "balanced":
@@ -140,7 +236,6 @@ func GetConfig(scenario string) *Config {
 		// Reduce memory usage
 		base.WorkerCount = max(2, maxProcs/2)
 		base.BatchSize = 250
-		base.MaxQueueSize = 5000
 		base.MemoryQuota = 256 * 1024 * 1024 // 256MB
 
 	case "cpu_intensive":
@@ -149,13 +244,10 @@ func GetConfig(scenario string) *Config {
 		base.WorkerCount = maxProcs * 4 // Even more workers for CPU-bound tasks
 		if maxProcs >= 16 {
 			base.BatchSize = 4500 // Large batches to keep all cores busy
-			base.MaxQueueSize = 45000
 		} else if maxProcs >= 8 {
 			base.BatchSize = 3500
-			base.MaxQueueSize = 35000
 		} else {
 			base.BatchSize = 2500
-			base.MaxQueueSize = 25000
 		}
 
 	case "max_performance":
@@ -164,20 +256,29 @@ func GetConfig(scenario string) *Config {
 		base.WorkerCount = maxProcs * 5    // Maximum workers
 		base.ShardCount = max(8, maxProcs) // More shards for parallelism
 		if maxProcs >= 16 {
-			base.BatchSize = 6000 // Very large batches for maximum throughput
-			base.MaxQueueSize = 60000
+			base.BatchSize = 6000                     // Very large batches for maximum throughput
 			base.MemoryQuota = 2 * 1024 * 1024 * 1024 // 2GB
 		} else if maxProcs >= 8 {
 			base.BatchSize = 5000
-			base.MaxQueueSize = 50000
 			base.MemoryQuota = 1536 * 1024 * 1024 // 1.5GB
 		} else {
 			base.BatchSize = 4000
-			base.MaxQueueSize = 40000
 		}
 		base.FlushInterval = 15 * time.Second   // Less frequent flushes for larger batches
 		base.MaxSegmentSize = 128 * 1024 * 1024 // 128MB segments
 	}
+
+	// A scenario must never raise the quota above what the container is allowed
+	// to use: when a cgroup memory limit is visible it wins over the profile.
+	if available, ok := availableMemory(); ok && available > 0 {
+		if budget := DefaultMemoryQuota(); base.MemoryQuota > budget {
+			base.MemoryQuota = budget
+		}
+	}
+
+	// IndexDocuments waits for completion, so retaining thousands of whole
+	// batches cannot improve worker throughput and only expands peak memory.
+	base.MaxQueueSize = max(4, base.WorkerCount*2)
 
 	return base
 }
@@ -195,6 +296,10 @@ type LogDocument struct {
 	RegionCode   string   `json:"region_code,omitempty"`
 	Province     string   `json:"province,omitempty"`
 	City         string   `json:"city,omitempty"`
+	C1           string   `json:"c1,omitempty"`
+	C2           string   `json:"c2,omitempty"`
+	C3           string   `json:"c3,omitempty"`
+	C4           string   `json:"c4,omitempty"`
 	Method       string   `json:"method"`
 	Path         string   `json:"path"`
 	PathExact    string   `json:"path_exact"`
@@ -213,6 +318,7 @@ type LogDocument struct {
 	FilePath     string   `json:"file_path"`     // Actual physical file path (e.g., /var/log/nginx/access.log.1.gz)
 	MainLogPath  string   `json:"main_log_path"` // Main log group path (e.g., /var/log/nginx/access.log)
 	Raw          string   `json:"raw"`
+	Level        string   `json:"level,omitempty"` // Severity of an error log entry
 }
 
 // IndexJob represents a single indexing job
@@ -249,7 +355,8 @@ type IndexStats struct {
 	Shards            []*ShardInfo       `json:"shards"`
 	IndexingRate      float64            `json:"indexing_rate"` // Docs per second
 	MemoryUsage       int64              `json:"memory_usage"`  // Bytes
-	QueueSize         int                `json:"queue_size"`    // Pending jobs
+	QueueMemoryUsage  int64              `json:"queue_memory_usage"`
+	QueueSize         int                `json:"queue_size"` // Pending jobs
 	WorkerStats       []*WorkerStats     `json:"worker_stats"`
 	LastOptimized     int64              `json:"last_optimized"` // Unix timestamp
 	OptimizationStats *OptimizationStats `json:"optimization_stats,omitempty"`
@@ -280,8 +387,6 @@ type OptimizationStats struct {
 type Indexer interface {
 	IndexDocument(ctx context.Context, doc *Document) error
 	IndexDocuments(ctx context.Context, docs []*Document) error
-	IndexDocumentAsync(doc *Document, callback func(error))
-	IndexDocumentsAsync(docs []*Document, callback func(error))
 
 	StartBatch() BatchWriterInterface
 	FlushAll() error
@@ -304,23 +409,6 @@ type BatchWriterInterface interface {
 	Flush() (*IndexResult, error)
 	Size() int
 	Reset()
-}
-
-// ShardManager manages multiple index shards
-type ShardManager interface {
-	Initialize() error
-	GetShard(key string) (bleve.Index, int, error)
-	// GetShardForDocument routes by main log group and key; required for grouped manager
-	// mainLogPath must be non-empty
-	GetShardForDocument(mainLogPath string, key string) (bleve.Index, int, error)
-	GetShardByID(id int) (bleve.Index, error)
-	GetAllShards() []bleve.Index
-	GetShardStats() []*ShardInfo
-	CreateShard(id int, path string) error
-	CloseShard(id int) error
-	OptimizeShard(id int) error
-	HealthCheck() error
-	Close() error // Close all shards and cleanup resources
 }
 
 // MetricsCollector collects and reports indexing metrics
@@ -348,124 +436,6 @@ type Metrics struct {
 	AverageThroughput  float64 `json:"average_throughput"` // docs per second
 	AverageBatchTimeMS float64 `json:"average_batch_time_ms"`
 	AverageOptTimeS    float64 `json:"average_optimization_time_s"`
-}
-
-// CreateLogIndexMapping creates optimized index mapping for log entries
-func CreateLogIndexMapping() mapping.IndexMapping {
-	indexMapping := bleve.NewIndexMapping()
-
-	// Configure text analyzer for better search
-	indexMapping.DefaultAnalyzer = "standard"
-
-	// Define document mapping
-	docMapping := bleve.NewDocumentMapping()
-
-	// Timestamp field - stored and indexed for range queries
-	timestampMapping := bleve.NewNumericFieldMapping()
-	timestampMapping.Store = true
-	timestampMapping.Index = true
-	docMapping.AddFieldMappingsAt("timestamp", timestampMapping)
-
-	// IP field - keyword for exact matching
-	ipMapping := bleve.NewTextFieldMapping()
-	ipMapping.Store = true
-	ipMapping.Index = true
-	ipMapping.Analyzer = "keyword"
-	ipMapping.DocValues = true // Enable for faceting performance
-	docMapping.AddFieldMappingsAt("ip", ipMapping)
-
-	// Geographic fields
-	regionMapping := bleve.NewTextFieldMapping()
-	regionMapping.Store = true
-	regionMapping.Index = true
-	regionMapping.Analyzer = "keyword"
-	docMapping.AddFieldMappingsAt("region_code", regionMapping)
-	docMapping.AddFieldMappingsAt("province", regionMapping)
-	docMapping.AddFieldMappingsAt("city", regionMapping)
-
-	// HTTP method - keyword
-	methodMapping := bleve.NewTextFieldMapping()
-	methodMapping.Store = true
-	methodMapping.Index = true
-	methodMapping.Analyzer = "keyword"
-	docMapping.AddFieldMappingsAt("method", methodMapping)
-
-	// Path field - both analyzed and keyword for different query types
-	pathMapping := bleve.NewTextFieldMapping()
-	pathMapping.Store = true
-	pathMapping.Index = true
-	pathMapping.Analyzer = "standard"
-	docMapping.AddFieldMappingsAt("path", pathMapping)
-
-	pathKeywordMapping := bleve.NewTextFieldMapping()
-	pathKeywordMapping.Store = false
-	pathKeywordMapping.Index = true
-	pathKeywordMapping.Analyzer = "keyword"
-	pathKeywordMapping.DocValues = true // Enable for faceting performance
-	docMapping.AddFieldMappingsAt("path_exact", pathKeywordMapping)
-
-	// Status code - numeric for range queries
-	statusMapping := bleve.NewNumericFieldMapping()
-	statusMapping.Store = true
-	statusMapping.Index = true
-	docMapping.AddFieldMappingsAt("status", statusMapping)
-
-	// Bytes sent - numeric
-	bytesMapping := bleve.NewNumericFieldMapping()
-	bytesMapping.Store = true
-	bytesMapping.Index = true
-	docMapping.AddFieldMappingsAt("bytes_sent", bytesMapping)
-
-	// Referer and User Agent - analyzed text
-	textMapping := bleve.NewTextFieldMapping()
-	textMapping.Store = true
-	textMapping.Index = true
-	textMapping.Analyzer = "standard"
-	docMapping.AddFieldMappingsAt("referer", textMapping)
-	docMapping.AddFieldMappingsAt("user_agent", textMapping)
-
-	// Browser, OS, Device - keywords
-	keywordMapping := bleve.NewTextFieldMapping()
-	keywordMapping.Store = true
-	keywordMapping.Index = true
-	keywordMapping.Analyzer = "keyword"
-	docMapping.AddFieldMappingsAt("browser", keywordMapping)
-	docMapping.AddFieldMappingsAt("browser_version", keywordMapping)
-	docMapping.AddFieldMappingsAt("os", keywordMapping)
-	docMapping.AddFieldMappingsAt("os_version", keywordMapping)
-	docMapping.AddFieldMappingsAt("device_type", keywordMapping)
-
-	// Request and upstream time - numeric
-	timeMapping := bleve.NewNumericFieldMapping()
-	timeMapping.Store = true
-	timeMapping.Index = true
-	docMapping.AddFieldMappingsAt("request_time", timeMapping)
-	docMapping.AddFieldMappingsAt("upstream_time", timeMapping)
-
-	// Raw log line - stored but not indexed (for retrieval)
-	rawMapping := bleve.NewTextFieldMapping()
-	rawMapping.Store = true
-	rawMapping.Index = false
-	docMapping.AddFieldMappingsAt("raw", rawMapping)
-
-	// File path - keyword for filtering by file
-	fileMapping := bleve.NewTextFieldMapping()
-	fileMapping.Store = true
-	fileMapping.Index = true
-	fileMapping.Analyzer = "keyword"
-	docMapping.AddFieldMappingsAt("file_path", fileMapping)
-
-	// Main log path - keyword for efficient log group filtering
-	mainLogMapping := bleve.NewTextFieldMapping()
-	mainLogMapping.Store = true
-	mainLogMapping.Index = true
-	mainLogMapping.Analyzer = "keyword"
-	mainLogMapping.DocValues = true // Enable for efficient faceting and filtering
-	docMapping.AddFieldMappingsAt("main_log_path", mainLogMapping)
-
-	indexMapping.AddDocumentMapping("_default", docMapping)
-
-	return indexMapping
 }
 
 // Priority levels for indexing jobs

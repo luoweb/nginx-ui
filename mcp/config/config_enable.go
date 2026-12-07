@@ -4,11 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/0xJacky/Nginx-UI/internal/config"
-	"github.com/0xJacky/Nginx-UI/internal/helper"
+	"github.com/0xJacky/Nginx-UI/internal/ingress"
 	"github.com/0xJacky/Nginx-UI/internal/mcp"
 	"github.com/0xJacky/Nginx-UI/internal/nginx"
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
@@ -47,43 +46,59 @@ func handleNginxConfigEnable(ctx context.Context, request mcpgo.CallToolRequest)
 	}
 
 	// Validate Source Exists
-	if _, err := os.Stat(srcPath); err != nil {
+	if _, err := nginx.Stat(srcPath); err != nil {
 		return nil, fmt.Errorf("source configuration file not found at %s: %w", srcPath, err)
 	}
 
-	sitesEnabledDir := nginx.GetConfPath("sites-enabled")
-	dstTargetPath, err := config.ResolveConfPath("sites-enabled", name)
+	// The link is created directly in sites-enabled under the source's name.
+	// Only its directory has to lie in sites-enabled: an entry already there
+	// is a symlink into sites-available.
+	sitesEnabledDir, err := config.ResolveConfPath("sites-enabled")
 	if err != nil {
 		return nil, err
 	}
-	dstPath := nginx.GetConfSymlinkPath(filepath.Join(sitesEnabledDir, filepath.Base(dstTargetPath)))
-
-	// Ensure the link we are about to create doesn't point outside sites-enabled
-	if !helper.IsUnderDirectory(dstPath, sitesEnabledDir) {
+	dstTargetPath, err := config.ResolveConfPathInDirPreserveLeaf("sites-enabled", filepath.Base(srcPath))
+	if err != nil {
+		return nil, err
+	}
+	dstPath := nginx.GetConfSymlinkPath(dstTargetPath)
+	if filepath.Dir(dstPath) != sitesEnabledDir {
 		return nil, config.ErrPathIsNotUnderTheNginxConfDir
 	}
 
 	// Ensure destination directory exists
-	if !helper.FileExists(sitesEnabledDir) {
-		if err := os.MkdirAll(sitesEnabledDir, 0755); err != nil {
+	dirExists, err := nginx.Exists(sitesEnabledDir)
+	if err != nil {
+		return nil, err
+	}
+	if !dirExists {
+		if err := nginx.MkdirAll(sitesEnabledDir, 0755); err != nil {
 			return nil, fmt.Errorf("failed to create sites-enabled directory: %w", err)
 		}
 	}
 
 	// Check if Destination Already Exists
-	if helper.FileExists(dstPath) {
+	dstExists, err := nginx.EntryExists(dstPath)
+	if err != nil {
+		return nil, err
+	}
+	if dstExists {
 		if !overwrite {
 			return nil, fmt.Errorf("configuration is already enabled (symlink exists at %s)", dstPath)
 		}
+		// MCP tools never replace the enabled entry of an ingress site.
+		if err := ingress.CheckManagedPath(srcPath, false); err != nil {
+			return nil, err
+		}
 		// Remove existing symlink/file if overwrite is true
-		if err := os.Remove(dstPath); err != nil {
+		if err := nginx.Remove(dstPath); err != nil {
 			return nil, fmt.Errorf("failed to remove existing configuration at %s: %w", dstPath, err)
 		}
 	}
 
 	// Create Symlink
 	// We link srcPath -> dstPath
-	if err := os.Symlink(srcPath, dstPath); err != nil {
+	if err := nginx.Symlink(srcPath, dstPath); err != nil {
 		return nil, fmt.Errorf("failed to create symlink: %w", err)
 	}
 
@@ -92,14 +107,21 @@ func handleNginxConfigEnable(ctx context.Context, request mcpgo.CallToolRequest)
 	res := nginx.Control(nginx.TestConfig)
 	if res.IsError() {
 		// Revert change (remove symlink) if test fails to prevent breaking Nginx
-		os.Remove(dstPath)
-		return nil, fmt.Errorf("nginx config test failed: %v", res.GetError())
+		return nil, config.RollbackError(
+			fmt.Errorf("nginx config test failed: %v", res.GetError()),
+			func() error { return config.RemoveEnabledLink(dstPath) },
+		)
 	}
 
 	// Reload Nginx
 	res = nginx.Control(nginx.Reload)
 	if res.IsError() {
-		return nil, fmt.Errorf("nginx reload failed: %v", res.GetError())
+		// The symlink has to go as well, otherwise the configuration that just
+		// failed to load stays enabled and breaks the next Nginx start.
+		return nil, config.RollbackError(
+			fmt.Errorf("nginx reload failed: %v", res.GetError()),
+			func() error { return config.RemoveEnabledLinkAndReload(dstPath) },
+		)
 	}
 
 	// Construct Success Response

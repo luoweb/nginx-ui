@@ -5,6 +5,7 @@ import config from '@/api/config'
 import ngx from '@/api/ngx'
 import stream from '@/api/stream'
 import { useNgxConfigStore } from '@/components/NgxConfigEditor'
+import { isRestrictedDirectivesNotApplied, useRestrictedDirectives } from '@/composables/useRestrictedDirectives'
 import { ConfigStatus } from '@/constants'
 
 export const useStreamEditorStore = defineStore('streamEditor', () => {
@@ -22,24 +23,54 @@ export const useStreamEditorStore = defineStore('streamEditor', () => {
   const status = ref(ConfigStatus.Disabled)
 
   const ngxConfigStore = useNgxConfigStore()
+  const { withConfirmation } = useRestrictedDirectives()
   const { ngxConfig, configText, curServerIdx, curServer, curServerDirectives, curDirectivesMap } = storeToRefs(ngxConfigStore)
 
+  // This store is a singleton, so opening another stream reuses the state left
+  // behind by the previous one. Every init() run takes a ticket and only the
+  // newest one may write, otherwise a slow response for the stream the operator
+  // just left would land on top of the one now on screen.
+  let loadSeq = 0
+
+  function reset() {
+    name.value = ''
+    advanceMode.value = false
+    parseErrorStatus.value = false
+    parseErrorMessage.value = ''
+    data.value = {} as Stream
+    autoCert.value = false
+    certInfoMap.value = {}
+    filename.value = ''
+    filepath.value = ''
+    status.value = ConfigStatus.Disabled
+    ngxConfigStore.reset()
+  }
+
   async function init(_name: string) {
+    const seq = ++loadSeq
     loading.value = true
+    reset()
     name.value = _name
     await nextTick()
+    if (seq !== loadSeq)
+      return
 
     if (name.value) {
       try {
         const r = await stream.getItem(encodeURIComponent(name.value))
+        if (seq !== loadSeq)
+          return
         handleResponse(r)
       }
       catch (error) {
+        if (seq !== loadSeq)
+          return
         handleParseError(error as { error?: string, message: string })
       }
     }
 
-    loading.value = false
+    if (seq === loadSeq)
+      loading.value = false
   }
 
   async function buildConfig() {
@@ -65,18 +96,25 @@ export const useStreamEditorStore = defineStore('streamEditor', () => {
         data.value.namespace_id = 0
       }
 
-      const response = await stream.updateItem(encodeURIComponent(name.value), {
+      // Content holding njs or Perl directives is refused until the
+      // administrator confirms it; the composable asks and repeats the save.
+      const response = await withConfirmation(allowRestrictedDirectives => stream.updateItem(encodeURIComponent(name.value), {
         content: configText.value,
         overwrite: true,
         namespace_id: data.value.namespace_id,
         sync_node_ids: data.value.sync_node_ids,
         post_action: 'reload_nginx',
-      })
+        allow_restricted_directives: allowRestrictedDirectives || undefined,
+      }))
 
       handleResponse(response)
     }
     catch (error) {
-      handleParseError(error as { error?: string, message: string })
+      // A dismissed confirmation left the file untouched and was explained
+      // by its own dialog, so the editor keeps the content as it is instead
+      // of reporting a parse error and reloading from disk.
+      if (!isRestrictedDirectivesNotApplied(error))
+        handleParseError(error as { error?: string, message: string })
     }
     finally {
       saving.value = false
@@ -87,8 +125,11 @@ export const useStreamEditorStore = defineStore('streamEditor', () => {
     console.error(e)
     parseErrorStatus.value = true
     parseErrorMessage.value = e.message
-    config.getItem(`streams-available/${encodeURIComponent(name.value)}`).then(r => {
-      configText.value = r.content
+    const target = name.value
+    config.getItem(`streams-available/${encodeURIComponent(target)}`).then(r => {
+      // Another stream may have taken over the store while this was in flight.
+      if (name.value === target)
+        configText.value = r.content
     })
   }
 
@@ -103,9 +144,6 @@ export const useStreamEditorStore = defineStore('streamEditor', () => {
     filepath.value = r.filepath
     configText.value = r.config
     data.value = r
-    Object.assign(ngxConfig, r.tokenized)
-
-    const ngxConfigStore = useNgxConfigStore()
 
     if (r.tokenized)
       ngxConfigStore.setNgxConfig(r.tokenized)
@@ -121,13 +159,8 @@ export const useStreamEditorStore = defineStore('streamEditor', () => {
         await buildConfig()
       }
       else {
-        let r = await stream.getItem(encodeURIComponent(name.value))
+        const r = await stream.getItem(encodeURIComponent(name.value))
         await handleResponse(r)
-        r = await ngx.tokenize_config(configText.value)
-        Object.assign(ngxConfig, {
-          ...r,
-          name: name.value,
-        })
       }
     }
     // eslint-disable-next-line ts/no-explicit-any
@@ -158,6 +191,7 @@ export const useStreamEditorStore = defineStore('streamEditor', () => {
     configText,
     status,
     init,
+    reset,
     save,
     handleModeChange,
   }

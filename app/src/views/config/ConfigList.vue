@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import { StarFilled, StarOutlined } from '@antdv-next/icons'
 import { StdTable } from '@uozi-admin/curd'
 import config from '@/api/config'
 import FooterToolBar from '@/components/FooterToolbar'
 import InspectConfig from '@/components/InspectConfig'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
+import { useConfigFavorites } from '@/composables/useConfigFavorites'
 import { isProtectedPath } from '@/views/config/configUtils'
 import Delete from './components/Delete.vue'
+import Deploy from './components/Deploy.vue'
 import Mkdir from './components/Mkdir.vue'
 import Rename from './components/Rename.vue'
 import configColumns from './configColumns'
@@ -37,6 +40,8 @@ watch(getParams, () => {
 const refInspectConfig = useTemplateRef('refInspectConfig')
 const breadcrumbs = useBreadcrumbs()
 
+const { isFavorite, toggleFavorite } = useConfigFavorites()
+
 function updateBreadcrumbs() {
   const filteredPath = basePath.value
     .split('/')
@@ -64,17 +69,21 @@ function updateBreadcrumbs() {
     }
   })
 
-  breadcrumbs.value = [{
-    name: 'Dashboard',
-    translatedName: () => $gettext('Dashboard'),
-    path: '/dashboard',
-    hasChildren: false,
-  }, {
-    name: 'Manage Configs',
-    translatedName: () => $gettext('Manage Configs'),
-    path: '/config',
-    hasChildren: false,
-  }, ...path]
+  breadcrumbs.value = [
+    {
+      name: 'Home',
+      translatedName: () => $gettext('Home'),
+      path: '/',
+      hasChildren: false,
+    },
+    {
+      name: 'Manage Configs',
+      translatedName: () => $gettext('Manage Configs'),
+      path: '/config',
+      hasChildren: false,
+    },
+    ...path,
+  ]
 }
 
 onMounted(() => {
@@ -88,7 +97,9 @@ watch(route, () => {
 
 function goBack() {
   const pathSegments = basePath.value.split('/').slice(0, -2)
-  const encodedPath = pathSegments.length > 0 ? pathSegments.join('/') : ''
+  const encodedPath = pathSegments.length > 0
+    ? pathSegments.join('/')
+    : ''
 
   router.push({
     path: '/config',
@@ -101,6 +112,12 @@ function goBack() {
 const refMkdir = useTemplateRef('refMkdir')
 const refRename = useTemplateRef('refRename')
 const refDelete = useTemplateRef('refDelete')
+const refDeploy = useTemplateRef('refDeploy')
+
+// Deploy needs the same encoded path the list uses to navigate into a directory.
+function openDeploy(name: string) {
+  refDeploy.value?.open(`${basePath.value}${encodeURIComponent(name)}`, name)
+}
 
 // Check if a file/directory is protected
 function isProtected(name: string) {
@@ -153,6 +170,16 @@ function isProtected(name: string) {
     >
       <template #beforeActions="{ record }">
         <AButton
+          v-if="!record.is_dir"
+          type="link"
+          size="small"
+          :title="isFavorite(basePath, record.name) ? $gettext('Unfavorite') : $gettext('Favorite')"
+          @click="() => toggleFavorite(basePath, record.name)"
+        >
+          <StarFilled v-if="isFavorite(basePath, record.name)" class="favorite-on" />
+          <StarOutlined v-else />
+        </AButton>
+        <AButton
           type="link"
           size="small"
           @click="() => {
@@ -180,6 +207,14 @@ function isProtected(name: string) {
           }"
         >
           {{ $gettext('Modify') }}
+        </AButton>
+        <AButton
+          v-if="record.is_dir"
+          type="link"
+          size="small"
+          @click="() => openDeploy(record.name)"
+        >
+          {{ $gettext('Deploy') }}
         </AButton>
         <AButton
           v-if="!isProtected(record.name)"
@@ -212,6 +247,7 @@ function isProtected(name: string) {
       ref="refDelete"
       @deleted="() => table?.refresh()"
     />
+    <Deploy ref="refDeploy" />
     <FooterToolBar v-if="basePath">
       <AButton @click="goBack">
         {{ $gettext('Back') }}
@@ -221,5 +257,7 @@ function isProtected(name: string) {
 </template>
 
 <style scoped>
-
+.favorite-on {
+  color: var(--ant-color-warning);
+}
 </style>

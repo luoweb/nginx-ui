@@ -1,4 +1,5 @@
 import { LocaleSpecificConfig, DefaultTheme } from 'vitepress'
+import { pluginNav, pluginSidebar } from './plugin'
 import { demoUrl, editLinkPattern } from './common'
 
 export const zhCNConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
@@ -6,6 +7,7 @@ export const zhCNConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
     nav: [
       { text: '首页', link: '/zh_CN/' },
       { text: '手册', link: '/zh_CN/guide/about' },
+      pluginNav('zh_CN'),
       { text: '赞助', link: '/zh_CN/sponsor' },
       { text: '演示', link: demoUrl }
     ],
@@ -16,6 +18,7 @@ export const zhCNConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
     },
 
     sidebar: {
+      ...pluginSidebar('zh_CN'),
       '/zh_CN/guide/': [
         {
           text: '介绍',
@@ -25,7 +28,17 @@ export const zhCNConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
             { text: '即刻开始', link: '/zh_CN/guide/getting-started' },
             { text: '使用 Homebrew 安装', link: '/zh_CN/guide/install-homebrew' },
             { text: '使用 Winget 安装', link: '/zh_CN/guide/install-winget' },
-            { text: '安装脚本', link: '/zh_CN/guide/install-script-linux' }
+            { text: '安装脚本', link: '/zh_CN/guide/install-script-linux' },
+            { text: '升级到 v3', link: '/zh_CN/guide/upgrade-v3' },
+            { text: '证书迁移指南', link: '/zh_CN/guide/cert-migration' }
+          ]
+        },
+        {
+          text: '部署指南',
+          collapsed: false,
+          items: [
+            { text: '在 Docker 中管理宿主机 Nginx', link: '/zh_CN/guide/manage-host-nginx-from-docker' },
+            { text: '使用集群节点管理多主机 Nginx', link: '/zh_CN/guide/manage-multi-host-nginx-with-cluster' }
           ]
         },
         {
@@ -36,6 +49,7 @@ export const zhCNConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
             { text: '构建', link: '/zh_CN/guide/build' },
             { text: '项目结构', link: '/zh_CN/guide/project-structure' },
             { text: '配置模板', link: '/zh_CN/guide/nginx-ui-template' },
+            { text: '片段', link: '/zh_CN/guide/snippets' },
             { text: '开发翻译', link: '/zh_CN/guide/dev-translate' },
             { text: '贡献代码', link: '/zh_CN/guide/contributing' }
           ]
@@ -47,6 +61,13 @@ export const zhCNConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
             { text: '概述', link: '/zh_CN/guide/mcp' },
             { text: '配置文件管理', link: '/zh_CN/guide/mcp-config' },
             { text: 'Nginx 服务管理', link: '/zh_CN/guide/mcp-nginx' },
+          ]
+        },
+        {
+          text: '自动化',
+          collapsed: false,
+          items: [
+            { text: 'Ingress API', link: '/zh_CN/guide/ingress' },
           ]
         },
         {
@@ -67,6 +88,7 @@ export const zhCNConfig: LocaleSpecificConfig<DefaultTheme.Config> = {
             { text: 'Nginx Log', link: '/zh_CN/guide/config-nginx-log' },
             { text: 'Node', link: '/zh_CN/guide/config-node' },
             { text: 'Open AI', link: '/zh_CN/guide/config-openai' },
+            { text: 'Plugin', link: '/zh_CN/guide/config-plugin' },
             { text: 'Server', link: '/zh_CN/guide/config-server' },
             { text: 'Site Check', link: '/zh_CN/guide/config-sitecheck' },
             { text: 'Terminal', link: '/zh_CN/guide/config-terminal' },

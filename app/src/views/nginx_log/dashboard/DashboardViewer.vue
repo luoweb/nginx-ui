@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import type { AnalyticsRequest, ChinaMapData, DashboardAnalytics, DashboardRequest, WorldMapData } from '@/api/nginx_log'
-import { Col, Row } from 'ant-design-vue'
+import type { AnalyticsRequest, ChinaMapData, DashboardAnalytics, WorldMapData } from '@/api/nginx_log'
+import { Col, Row } from 'antdv-next'
 import dayjs from 'dayjs'
 import nginx_log from '@/api/nginx_log'
+import settingsApi from '@/api/settings'
 import LoadingState from '../components/LoadingState.vue'
 import BrowserStatsTable from './components/BrowserStatsTable.vue'
 import DailyTrendsChart from './components/DailyTrendsChart.vue'
@@ -13,6 +14,7 @@ import HourlyChart from './components/HourlyChart.vue'
 import OSStatsTable from './components/OSStatsTable.vue'
 import SummaryStats from './components/SummaryStats.vue'
 import TopUrlsTable from './components/TopUrlsTable.vue'
+import { buildDashboardRequest, getDefaultDashboardDateRange } from './dateRange'
 
 // Props
 const props = defineProps<{
@@ -22,10 +24,7 @@ const props = defineProps<{
 // Reactive data
 const loading = ref(true)
 const dashboardData = ref<DashboardAnalytics | null>(null)
-const dateRange = ref<[dayjs.Dayjs, dayjs.Dayjs]>([
-  dayjs().subtract(7, 'day'), // Default fallback
-  dayjs(),
-])
+const dateRange = ref<[dayjs.Dayjs, dayjs.Dayjs]>(getDefaultDashboardDateRange())
 const timeRangeLoaded = ref(false)
 const hasValidTimeRange = ref(false)
 
@@ -33,6 +32,7 @@ const hasValidTimeRange = ref(false)
 const worldMapData = ref<WorldMapData[] | null>(null)
 const chinaMapData = ref<ChinaMapData[] | null>(null)
 const geoLoading = ref(false)
+const hasGeoMapPathConfigured = ref(false)
 
 // Overall loading state for refresh button
 const refreshLoading = computed(() => loading.value || geoLoading.value)
@@ -46,13 +46,9 @@ async function loadTimeRange() {
     const preflight = await nginx_log.getPreflight(props.logPath)
 
     if (preflight.time_range && preflight.time_range.start && preflight.time_range.end) {
-      // Set start_date to 00:00:00 and end_date to 23:59:59
-      const endTime = dayjs.unix(preflight.time_range.end).endOf('day')
-
-      // Use last week's data as default range (from last day back to 7 days ago)
-      const weekStart = endTime.subtract(7, 'day').startOf('day')
-      const lastDayEnd = endTime
-      dateRange.value = [weekStart, lastDayEnd]
+      // Default to the latest day with indexed data. Wider ranges remain
+      // available through the date-range presets without delaying first paint.
+      dateRange.value = getDefaultDashboardDateRange(dayjs.unix(preflight.time_range.end))
       timeRangeLoaded.value = true
       hasValidTimeRange.value = true
     }
@@ -61,11 +57,7 @@ async function loadTimeRange() {
       timeRangeLoaded.value = true
       hasValidTimeRange.value = false
 
-      // Use default range (last 7 days from now)
-      dateRange.value = [
-        dayjs().subtract(7, 'day').startOf('day'),
-        dayjs().endOf('day'),
-      ]
+      dateRange.value = getDefaultDashboardDateRange()
     }
   }
   catch (error) {
@@ -74,11 +66,7 @@ async function loadTimeRange() {
     timeRangeLoaded.value = true
     hasValidTimeRange.value = false
 
-    // Use default range
-    dateRange.value = [
-      dayjs().subtract(7, 'day').startOf('day'),
-      dayjs().endOf('day'),
-    ]
+    dateRange.value = getDefaultDashboardDateRange()
   }
 }
 
@@ -86,11 +74,7 @@ async function loadTimeRange() {
 async function loadDashboardData() {
   loading.value = true
   try {
-    const request: DashboardRequest = {
-      log_path: props.logPath,
-      start_date: dateRange.value[0].format('YYYY-MM-DD'),
-      end_date: dateRange.value[1].format('YYYY-MM-DD'),
-    }
+    const request = buildDashboardRequest(props.logPath, dateRange.value)
 
     dashboardData.value = await nginx_log.getDashboardAnalytics(request)
   }
@@ -100,6 +84,17 @@ async function loadDashboardData() {
   }
   finally {
     loading.value = false
+  }
+}
+
+async function loadGeoMapConfig() {
+  try {
+    const settings = await settingsApi.get()
+    hasGeoMapPathConfigured.value = Boolean(settings.nginx_log?.geo_map_path?.trim())
+  }
+  catch (error) {
+    console.error('Failed to load nginx_log geo map path settings:', error)
+    hasGeoMapPathConfigured.value = false
   }
 }
 
@@ -113,13 +108,11 @@ async function loadGeographicData() {
       end_time: dateRange.value[1].unix(),
     }
 
-    // Load both world and China map data in parallel
-    const [worldResponse, chinaResponse] = await Promise.all([
-      nginx_log.getWorldMapData(request),
-      nginx_log.getChinaMapData(request),
-    ])
+    const worldResponse = await nginx_log.getWorldMapData(request)
 
     worldMapData.value = worldResponse.data
+
+    const chinaResponse = await nginx_log.getChinaMapData(request)
     chinaMapData.value = chinaResponse.data
   }
   catch (error) {
@@ -134,27 +127,39 @@ async function loadGeographicData() {
 
 // Refresh all dashboard data
 function refreshAllData() {
-  Promise.all([loadDashboardData(), loadGeographicData()])
+  Promise.all([
+    loadDashboardData(),
+    loadGeographicData(),
+  ])
 }
 
 // Initialize time range when log path changes
 watch(() => props.logPath, async () => {
   timeRangeLoaded.value = false
   const oldDateRange = dateRange.value
-  await loadTimeRange()
+  await Promise.all([
+    loadTimeRange(),
+    loadGeoMapConfig(),
+  ])
 
   // Load dashboard data if dateRange didn't change (no automatic trigger from watch below)
   if (timeRangeLoaded.value
     && oldDateRange[0].isSame(dateRange.value[0])
     && oldDateRange[1].isSame(dateRange.value[1])) {
-    await Promise.all([loadDashboardData(), loadGeographicData()])
+    await Promise.all([
+      loadDashboardData(),
+      loadGeographicData(),
+    ])
   }
 }, { immediate: true })
 
 // Reload data when date range changes (after initial load)
 watch(dateRange, () => {
   if (timeRangeLoaded.value) {
-    Promise.all([loadDashboardData(), loadGeographicData()])
+    Promise.all([
+      loadDashboardData(),
+      loadGeographicData(),
+    ])
   }
 }, { deep: true })
 </script>
@@ -204,7 +209,12 @@ watch(dateRange, () => {
           <GeoMapChart
             :world-data="worldMapData"
             :china-data="chinaMapData"
+            :enable-china-map="true"
+            :geo-map-path-configured="hasGeoMapPathConfigured"
             :loading="geoLoading"
+            :log-path="logPath"
+            :start-time="dateRange[0].unix()"
+            :end-time="dateRange[1].unix()"
           />
         </Col>
       </Row>

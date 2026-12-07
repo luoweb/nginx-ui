@@ -6,14 +6,24 @@ import (
 
 var Migrations = []*gormigrate.Migration{
 	SiteCategoryToNamespace,
-	RenameAuthsToUsers,
 	UpdateCertDomains,
 	RenameEnvGroupsToNamespaces,
 	RenameEnvironmentsToNodes,
 	AddProviderCodeToDnsCredentials,
 	EncryptSensitiveJSONFields,
+	DropLegacyRenamedTableIndexes,
+	RepairCertDomainsJSON,
+	CollapseBanIPRows,
+	BackfillCertChallengeConfig,
+	AddProbeKindToSiteConfigs,
+	AddStorageConfigToAutoBackups,
+	CreateCertDeployTables,
+	CreateBlocklistSourcesTable,
+	CreateUpstreamDiscoveriesTable,
+	AddAutoCertDisabledByToCerts,
 }
 
 var BeforeAutoMigrate = []*gormigrate.Migration{
 	FixSiteAndStreamPathUnique,
+	RenameAuthsToUsers,
 }

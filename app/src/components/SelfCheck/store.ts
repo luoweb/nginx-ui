@@ -2,6 +2,7 @@ import type { TaskReport } from './tasks'
 import type { SelfCheckAccessOptions } from '@/api/self_check'
 import { debounce } from 'lodash'
 import selfCheck, { ReportStatus } from '@/api/self_check'
+import { nodeScopeGeneration, onNodeScopeReset } from '@/lib/node/nodeScope'
 import frontendTasks from './tasks/frontend'
 
 export const useSelfCheckStore = defineStore('selfCheck', () => {
@@ -48,6 +49,7 @@ export const useSelfCheckStore = defineStore('selfCheck', () => {
 
     loading.value = true
     accessError.value = ''
+    const generation = nodeScopeGeneration()
     try {
       const backendReports = (await selfCheck.run(options)).map(r => {
         return {
@@ -72,10 +74,20 @@ export const useSelfCheckStore = defineStore('selfCheck', () => {
           }
         }),
       )
-      data.value = [...backendReports, ...frontendReports]
+      // Checked the previous node; the new one runs its own check.
+      if (generation !== nodeScopeGeneration())
+        return
+
+      data.value = [
+        ...backendReports,
+        ...frontendReports,
+      ]
       checked.value = true
     }
     catch (error) {
+      if (generation !== nodeScopeGeneration())
+        return
+
       console.error(error)
       data.value = []
       checked.value = false
@@ -84,7 +96,8 @@ export const useSelfCheckStore = defineStore('selfCheck', () => {
         : ((error as { message?: string })?.message || String(error))
     }
     finally {
-      loading.value = false
+      if (generation === nodeScopeGeneration())
+        loading.value = false
     }
   }
 
@@ -99,6 +112,15 @@ export const useSelfCheckStore = defineStore('selfCheck', () => {
 
   const fixing = ref<Record<string, boolean>>({})
 
+  onNodeScopeReset(() => {
+    data.value = []
+    loading.value = false
+    checked.value = false
+    accessError.value = ''
+    // The header checks again on mount; do not let the debounce swallow it.
+    check.cancel()
+  })
+
   async function fix(taskName: string, options?: SelfCheckAccessOptions) {
     if (fixing.value[taskName])
       return
@@ -106,12 +128,13 @@ export const useSelfCheckStore = defineStore('selfCheck', () => {
     fixing.value[taskName] = true
     try {
       await selfCheck.fix(taskName, options)
+      await runCheck(options)
+    }
+    catch {
+      // Error presentation is handled by the global response interceptor.
     }
     finally {
-      setTimeout(() => {
-        check(options)
-        fixing.value[taskName] = false
-      }, 1000)
+      fixing.value[taskName] = false
     }
   }
 
@@ -119,5 +142,15 @@ export const useSelfCheckStore = defineStore('selfCheck', () => {
     return data.value?.some(item => item.status === ReportStatus.Error)
   })
 
-  return { data, loading, fixing, checked, accessError, hasError, check, runCheck, fix }
+  return {
+    data,
+    loading,
+    fixing,
+    checked,
+    accessError,
+    hasError,
+    check,
+    runCheck,
+    fix,
+  }
 })

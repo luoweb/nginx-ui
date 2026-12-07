@@ -65,6 +65,50 @@ func TestDomainLifecycle(t *testing.T) {
 	require.Equal(t, "mock", records[0].Type)
 }
 
+func TestRecordLineLifecycle(t *testing.T) {
+	registerMockProvider()
+	setMockRecords(nil)
+	mockRecordLines = []dnsSvc.RecordLine{
+		{Code: "default", DisplayName: "Default"},
+		{Code: "telecom", DisplayName: "China Telecom"},
+	}
+
+	q := setupTestQuery(t)
+	ctx := context.Background()
+	service := dnsSvc.NewService()
+	cred := createCredential(t, q)
+	domain, err := service.CreateDomain(ctx, dnsSvc.DomainInput{
+		Domain:          "example.com",
+		DnsCredentialID: cred.ID,
+	})
+	require.NoError(t, err)
+
+	lines, err := service.ListRecordLines(ctx, domain.ID)
+	require.NoError(t, err)
+	require.Equal(t, mockRecordLines, lines)
+
+	line := " telecom "
+	created, err := service.CreateRecord(ctx, domain.ID, dnsSvc.RecordInput{
+		Type:    "a",
+		Name:    " www ",
+		Content: " 192.0.2.1 ",
+		TTL:     600,
+		Line:    &line,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "telecom", created.Line)
+
+	updated, err := service.UpdateRecord(ctx, domain.ID, created.ID, dnsSvc.RecordInput{
+		Type:    "a",
+		Name:    " www ",
+		Content: " 192.0.2.2 ",
+		TTL:     600,
+		Line:    &line,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "telecom", updated.Line)
+}
+
 func TestUpdateDDNSConfigRejectsInvalidIPVersionValues(t *testing.T) {
 	registerMockProvider()
 	setMockRecords(nil)
@@ -193,6 +237,7 @@ func TestRunDDNSUpdateNormalizesEmptyIPVersionAndRecordsBestEffortWarnings(t *te
 			Name:    "@",
 			Content: "198.51.100.10",
 			TTL:     600,
+			Line:    "telecom",
 		},
 		{
 			ID:      "aaaa-record",
@@ -234,11 +279,77 @@ func TestRunDDNSUpdateNormalizesEmptyIPVersionAndRecordsBestEffortWarnings(t *te
 
 	require.NoError(t, dnsSvc.RunDDNSUpdate(ctx, domain.ID))
 	require.Equal(t, []string{"a-record"}, getMockUpdatedRecordIDs())
+	require.Equal(t, "telecom", getMockUpdatedRecords()[0].Line)
 
 	var persisted model.DnsDomain
 	require.NoError(t, model.UseDB().WithContext(ctx).First(&persisted, domain.ID).Error)
 	require.Empty(t, persisted.DDNSConfig.IPVersion)
 	require.Contains(t, persisted.DDNSConfig.LastError, "ipv6:")
+}
+
+func TestListRecordsAcceptsCredentialWithOnlyAdditionalSettings(t *testing.T) {
+	// Providers that authenticate from an ambient identity, such as an Azure managed
+	// identity, carry no secrets at all: everything lives in the additional settings.
+	registerMockProvider()
+	setMockRecords([]dnsSvc.Record{{ID: "1", Type: "A", Name: "@", Content: "127.0.0.1", TTL: 60}})
+
+	q := setupTestQuery(t)
+	ctx := context.Background()
+	service := dnsSvc.NewService()
+
+	cred := &model.DnsCredential{
+		Name:     "Ambient Credential",
+		Provider: "Mock",
+		Config: &certdns.Config{
+			Code: "mock",
+			Configuration: &certdns.Configuration{
+				Credentials: map[string]string{"TOKEN": "  "},
+				Additional:  map[string]string{"SUBSCRIPTION_ID": "sub-1"},
+			},
+		},
+	}
+	require.NoError(t, q.DnsCredential.Create(cred))
+
+	domain, err := service.CreateDomain(ctx, dnsSvc.DomainInput{
+		Domain:          "example.com",
+		DnsCredentialID: cred.ID,
+	})
+	require.NoError(t, err)
+
+	records, err := service.ListRecords(ctx, domain.ID, dnsSvc.RecordListOptions{})
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+}
+
+func TestListRecordsRejectsFullyEmptyCredential(t *testing.T) {
+	registerMockProvider()
+	setMockRecords(nil)
+
+	q := setupTestQuery(t)
+	ctx := context.Background()
+	service := dnsSvc.NewService()
+
+	cred := &model.DnsCredential{
+		Name:     "Empty Credential",
+		Provider: "Mock",
+		Config: &certdns.Config{
+			Code: "mock",
+			Configuration: &certdns.Configuration{
+				Credentials: map[string]string{"TOKEN": ""},
+				Additional:  map[string]string{},
+			},
+		},
+	}
+	require.NoError(t, q.DnsCredential.Create(cred))
+
+	domain, err := service.CreateDomain(ctx, dnsSvc.DomainInput{
+		Domain:          "empty.example.com",
+		DnsCredentialID: cred.ID,
+	})
+	require.NoError(t, err)
+
+	_, err = service.ListRecords(ctx, domain.ID, dnsSvc.RecordListOptions{})
+	require.ErrorIs(t, err, dnsSvc.ErrInvalidCredential)
 }
 
 func setupTestQuery(tb testing.TB) *query.Query {
@@ -295,6 +406,10 @@ func (m *mockProvider) ListRecords(ctx context.Context, domain string, filter dn
 	return append([]dnsSvc.Record(nil), mockRecords...), nil
 }
 
+func (m *mockProvider) ListRecordLines(ctx context.Context, domain string) ([]dnsSvc.RecordLine, error) {
+	return append([]dnsSvc.RecordLine(nil), mockRecordLines...), nil
+}
+
 func (m *mockProvider) CreateRecord(ctx context.Context, domain string, input dnsSvc.RecordInput) (dnsSvc.Record, error) {
 	record := dnsSvc.Record{
 		ID:      fmt.Sprintf("created-%d", len(mockCreatedRecords)+1),
@@ -302,6 +417,7 @@ func (m *mockProvider) CreateRecord(ctx context.Context, domain string, input dn
 		Name:    input.Name,
 		Content: input.Content,
 		TTL:     input.TTL,
+		Line:    recordInputLine(input.Line),
 	}
 	mockCreatedRecords = append(mockCreatedRecords, record)
 	return record, nil
@@ -314,6 +430,7 @@ func (m *mockProvider) UpdateRecord(ctx context.Context, domain string, recordID
 		Name:    input.Name,
 		Content: input.Content,
 		TTL:     input.TTL,
+		Line:    recordInputLine(input.Line),
 	}
 	mockUpdatedRecords = append(mockUpdatedRecords, record)
 	return record, nil
@@ -328,6 +445,7 @@ func (m *mockProvider) DeleteRecord(ctx context.Context, domain string, recordID
 }
 
 var mockRecords []dnsSvc.Record
+var mockRecordLines []dnsSvc.RecordLine
 var mockCreatedRecords []dnsSvc.Record
 var mockUpdatedRecords []dnsSvc.Record
 var mockDeletedRecordIDs []string
@@ -336,11 +454,19 @@ var mockDeleteFailureErr error
 
 func setMockRecords(records []dnsSvc.Record) {
 	mockRecords = append([]dnsSvc.Record(nil), records...)
+	mockRecordLines = nil
 	mockCreatedRecords = nil
 	mockUpdatedRecords = nil
 	mockDeletedRecordIDs = nil
 	mockDeleteFailureID = ""
 	mockDeleteFailureErr = nil
+}
+
+func recordInputLine(line *string) string {
+	if line == nil {
+		return ""
+	}
+	return *line
 }
 
 func getMockCreatedRecords() []dnsSvc.Record {
@@ -353,6 +479,10 @@ func getMockUpdatedRecordIDs() []string {
 		ids = append(ids, record.ID)
 	}
 	return ids
+}
+
+func getMockUpdatedRecords() []dnsSvc.Record {
+	return append([]dnsSvc.Record(nil), mockUpdatedRecords...)
 }
 
 func getMockDeletedRecordIDs() []string {
@@ -395,7 +525,9 @@ func TestUpdateDDNSConfigSilentlySkipsRecordsOutsideIPVersionPolicy(t *testing.T
 	require.Equal(t, "A", cfg.Targets[0].Type)
 }
 
-func TestUpdateDDNSConfigAutoPairsSiblingRecordWhenIPv6Available(t *testing.T) {
+// An existing sibling the user left unselected is an explicit choice: cleanup
+// must neither adopt it as a target nor create a duplicate next to it (#1968).
+func TestUpdateDDNSConfigDoesNotAdoptUnselectedSiblingRecord(t *testing.T) {
 	registerMockProvider()
 	setMockRecords([]dnsSvc.Record{
 		{ID: "a-record", Type: "A", Name: "home", Content: "198.51.100.10", TTL: 600},
@@ -432,11 +564,10 @@ func TestUpdateDDNSConfigAutoPairsSiblingRecordWhenIPv6Available(t *testing.T) {
 		RecordIDs:                 []string{"a-record"},
 	})
 	require.NoError(t, err)
-	require.Len(t, cfg.Targets, 2)
-
-	ids := []string{cfg.Targets[0].ID, cfg.Targets[1].ID}
-	require.ElementsMatch(t, []string{"a-record", "aaaa-record"}, ids)
-	require.Empty(t, getMockCreatedRecords(), "no records should have been created (auto-pair only)")
+	require.Len(t, cfg.Targets, 1)
+	require.Equal(t, "a-record", cfg.Targets[0].ID)
+	require.Empty(t, getMockCreatedRecords(), "the unselected AAAA must not be duplicated")
+	require.Empty(t, getMockDeletedRecordIDs())
 }
 
 func TestUpdateDDNSConfigAutoCreatesSiblingRecordWhenAbsent(t *testing.T) {
@@ -484,7 +615,7 @@ func TestUpdateDDNSConfigAutoCreatesSiblingRecordWhenAbsent(t *testing.T) {
 	require.Equal(t, "2001:db8::20", created[0].Content)
 }
 
-func TestUpdateDDNSConfigDeletesSiblingRecordWhenFamilyUnavailable(t *testing.T) {
+func TestUpdateDDNSConfigDeletesSelectedRecordWhenFamilyUnavailable(t *testing.T) {
 	registerMockProvider()
 	setMockRecords([]dnsSvc.Record{
 		{ID: "a-record", Type: "A", Name: "home", Content: "198.51.100.10", TTL: 600},
@@ -514,7 +645,7 @@ func TestUpdateDDNSConfigDeletesSiblingRecordWhenFamilyUnavailable(t *testing.T)
 		IntervalSeconds:           dnsSvc.DefaultDDNSInterval(),
 		IPVersion:                 "ipv4_ipv6",
 		CleanupConflictingRecords: true,
-		RecordIDs:                 []string{"a-record"},
+		RecordIDs:                 []string{"a-record", "aaaa-record"},
 	})
 	require.NoError(t, err)
 	require.Len(t, result.Config.Targets, 1)
@@ -1302,7 +1433,7 @@ func TestUpdateDDNSConfigDeleteFailureReturnsSpecificError(t *testing.T) {
 		IntervalSeconds:           dnsSvc.DefaultDDNSInterval(),
 		IPVersion:                 "ipv4_ipv6",
 		CleanupConflictingRecords: true,
-		RecordIDs:                 []string{"a-record"},
+		RecordIDs:                 []string{"a-record", "aaaa-record"},
 	})
 	require.Error(t, err)
 	// cosy.WrapErrorWithParams returns a new *cosy.Error instance (no Unwrap),

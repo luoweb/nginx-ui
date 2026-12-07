@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import settings, { PROTECTED_VALUE_PLACEHOLDER } from '@/api/settings'
 import { use2FAModal } from '@/components/TwoFA'
+import { copyText } from '@/lib/helper'
 
 const props = defineProps<{
-  path: string
+  /** Protected settings path to reveal from. Ignored when `resolve` is given. */
+  path?: string
   placeholder?: string
+  /** Reveals a value that does not live in settings, such as a node's secret. */
+  resolve?: () => Promise<string>
 }>()
 
 const model = defineModel<string>({ required: true })
@@ -22,14 +26,13 @@ watch(model, value => {
   }
 })
 
+// While hidden, the real value must never reach the DOM: the blur below is
+// purely cosmetic, and selecting or copying the input would expose it.
 const displayValue = computed(() => {
   if (show.value)
     return revealedValue.value || model.value
 
-  if (model.value === PROTECTED_VALUE_PLACEHOLDER)
-    return 'Sensitive value hidden'
-
-  return model.value
+  return model.value ? 'Sensitive value hidden' : ''
 })
 
 async function ensureRevealedValue() {
@@ -39,7 +42,9 @@ async function ensureRevealedValue() {
   isLoading.value = true
   try {
     await twoFAModal.open()
-    const { value } = await settings.get_protected_value(props.path)
+    const value = props.resolve
+      ? await props.resolve()
+      : (await settings.get_protected_value(props.path!)).value
     revealedValue.value = value
     model.value = value
     return value
@@ -57,9 +62,17 @@ async function toggleShow() {
 }
 
 async function copyValue() {
-  const value = show.value ? model.value : await ensureRevealedValue()
-  await navigator.clipboard.writeText(value)
-  message.success($gettext('Copied'))
+  const value = show.value
+    ? model.value
+    : await ensureRevealedValue()
+  try {
+    await copyText(value)
+    message.success($gettext('Copied'))
+  }
+  catch (error) {
+    console.error(error)
+    message.error($gettext('Failed to copy to clipboard'))
+  }
 }
 
 function updateValue(value: string) {
@@ -75,8 +88,8 @@ function updateValue(value: string) {
     <AInput
       :value="displayValue"
       :readonly="!show"
-      :type="show ? 'text' : 'text'"
       :placeholder="placeholder"
+      :classes="{ root: 'sensitive-input-root', input: 'sensitive-input-input' }"
       @update:value="updateValue"
     >
       <template #suffix>
@@ -100,14 +113,14 @@ function updateValue(value: string) {
   border-radius: 10px;
 
   &.is-protected {
-    :deep(.ant-input) {
+    :deep(.sensitive-input-input) {
       color: transparent;
       text-shadow: 0 0 8px rgba(15, 23, 42, 0.72);
       user-select: none;
       cursor: not-allowed;
       caret-color: transparent;
     }
-    :deep(.ant-input-affix-wrapper) {
+    :deep(.sensitive-input-root) {
       background: rgba(148, 163, 184, 0.10);
       border-color: rgba(148, 163, 184, 0.32);
     }
@@ -116,7 +129,7 @@ function updateValue(value: string) {
 
 .dark .sensitive-input-shell {
   &.is-protected {
-    :deep(.ant-input) {
+    :deep(.sensitive-input-input) {
       text-shadow: 0 0 8px rgba(226, 232, 240, 0.75);
     }
   }
@@ -125,7 +138,7 @@ function updateValue(value: string) {
 @media (prefers-color-scheme: dark) {
   .sensitive-input-shell {
     &.is-protected {
-      :deep(.ant-input) {
+      :deep(.sensitive-input-input) {
         text-shadow: 0 0 8px rgba(226, 232, 240, 0.75);
       }
     }

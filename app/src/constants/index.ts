@@ -7,6 +7,9 @@ export enum ConfigStatus {
 }
 
 export enum AutoCertState {
+  // Auto-renewal paused because the certificate's site or stream is disabled;
+  // enabling it again resumes renewal.
+  Paused = -2,
   Disable = -1,
   Enable = 1,
   Sync = 2,
@@ -50,6 +53,11 @@ export const DeployModeMask = {
   remote: () => $gettext('Remote'),
 } as const
 
+export const SyncStrategyMask = {
+  manual: () => $gettext('Manual'),
+  auto: () => $gettext('Automatic'),
+} as const
+
 export const PrivateKeyTypeMask = {
   2048: 'RSA2048',
   3072: 'RSA3072',
@@ -72,6 +80,12 @@ export const PrivateKeyTypeEnum = {
   P256: 'P256',
   P384: 'P384',
 } as const
+
+// DefaultAutoCertKeyType is preselected when issuing a new ACME certificate.
+// P-384 replaces P-256 because browsers are moving away from P-256 keys.
+// Only new issuance uses it: an existing record keeps its stored key_type,
+// and the backend still reads an empty stored value as RSA 2048 on renewal.
+export const DefaultAutoCertKeyType = PrivateKeyTypeEnum.P384
 
 // Maps both legacy frontend keys (P256, 2048…) and canonical backend values
 // (EC256, RSA2048…) to a single form key. The backend's helper.GetKeyType

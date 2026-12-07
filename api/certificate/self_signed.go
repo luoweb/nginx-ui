@@ -2,7 +2,6 @@ package certificate
 
 import (
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -75,7 +74,7 @@ func GenerateSelfSignedCert(c *gin.Context) {
 
 	if err = writeSelfSignedFiles(certPath, keyPath, opts); err != nil {
 		// remove the partial directory so a failed generation leaves no orphan files
-		if rmErr := os.RemoveAll(dir); rmErr != nil {
+		if rmErr := nginx.RemoveAll(dir); rmErr != nil {
 			logger.Errorf("self-signed cert directory cleanup failed for id %d at %s: %v",
 				certModel.ID, dir, rmErr)
 		}
@@ -89,13 +88,17 @@ func GenerateSelfSignedCert(c *gin.Context) {
 
 	certModel.SSLCertificatePath = certPath
 	certModel.SSLCertificateKeyPath = keyPath
+	if fingerprint, fpErr := cert.CertificateFingerprintFromPath(certPath); fpErr == nil {
+		certModel.Fingerprint = fingerprint
+	}
 	if err = db.Model(certModel).Updates(map[string]any{
 		"ssl_certificate_path":     certPath,
 		"ssl_certificate_key_path": keyPath,
+		"fingerprint":              certModel.Fingerprint,
 	}).Error; err != nil {
 		logger.Errorf("self-signed cert id %d generated at %s but persisting paths failed: %v",
 			certModel.ID, dir, err)
-		if rmErr := os.RemoveAll(dir); rmErr != nil {
+		if rmErr := nginx.RemoveAll(dir); rmErr != nil {
 			logger.Errorf("self-signed cert directory cleanup failed for id %d at %s: %v",
 				certModel.ID, dir, rmErr)
 		}
@@ -154,6 +157,9 @@ func ModifySelfSignedCert(c *gin.Context) {
 	certModel.Name = req.Name
 	certModel.Domains = opts.DNSNames
 	certModel.KeyType = opts.KeyType
+	if fingerprint, fpErr := cert.CertificateFingerprintFromPath(certModel.SSLCertificatePath); fpErr == nil {
+		certModel.Fingerprint = fingerprint
+	}
 	certModel.SelfSignedConfig = &model.SelfSignedCertConfig{
 		IPAddresses:  opts.IPAddresses,
 		ValidityDays: opts.ValidityDays,
@@ -244,6 +250,10 @@ func normalizeStringSlice(in []string) []string {
 }
 
 // selfSignedSlug builds a filesystem-safe directory slug from a name.
+// maxSelfSignedSlugLength leaves room for the "_<id>" suffix within the 255
+// byte file name limit.
+const maxSelfSignedSlugLength = 200
+
 func selfSignedSlug(name string) string {
 	name = strings.TrimSpace(name)
 	if asciiName, err := idna.Lookup.ToASCII(name); err == nil {
@@ -259,7 +269,13 @@ func selfSignedSlug(name string) string {
 			b.WriteRune('_')
 		}
 	}
-	slug := strings.Trim(b.String(), "._-")
+	slug := b.String()
+	// The directory name also carries "_<id>", and a longer name would exceed
+	// the file name limit and send the files to the nginx configuration root.
+	if len(slug) > maxSelfSignedSlugLength {
+		slug = slug[:maxSelfSignedSlugLength]
+	}
+	slug = strings.Trim(slug, "._-")
 	if slug == "" {
 		slug = defaultSelfSignedSlug
 	}

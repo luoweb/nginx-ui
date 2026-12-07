@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/0xJacky/Nginx-UI/settings"
 )
 
 func TestProgressTracker_BasicFunctionality(t *testing.T) {
@@ -394,9 +396,19 @@ func TestEstimateFileLines(t *testing.T) {
 	}
 }
 
+// allowLogDir adds dir to the log directory whitelist for the duration of the
+// test, since EstimateFileLines reads only files inside it.
+func allowLogDir(t *testing.T, dir string) {
+	t.Helper()
+	original := settings.NginxSettings.LogDirWhiteList
+	t.Cleanup(func() { settings.NginxSettings.LogDirWhiteList = original })
+	settings.NginxSettings.LogDirWhiteList = append(append([]string{}, original...), dir)
+}
+
 func TestEstimateFileLines_RealFile(t *testing.T) {
 	// Create a temporary file with known content
 	tmpDir := t.TempDir()
+	allowLogDir(t, tmpDir)
 	testFile := filepath.Join(tmpDir, "test.log")
 
 	// Create test content with known line count
@@ -601,7 +613,7 @@ func TestRotationLogSupport(t *testing.T) {
 
 	// Test rotation log detection
 	rotationTests := []struct {
-		filePath  string
+		filePath   string
 		isRotation bool
 	}{
 		{"/var/log/nginx/access.log", true},
@@ -626,7 +638,7 @@ func TestRotationLogSupport(t *testing.T) {
 
 	// Test AddRotationFiles convenience method
 	tracker := NewProgressTracker("/var/log/nginx/access.log", nil)
-	
+
 	// Add multiple rotation files at once
 	rotationFiles := []string{
 		"/var/log/nginx/access.log",
@@ -635,9 +647,9 @@ func TestRotationLogSupport(t *testing.T) {
 		"/var/log/nginx/access.1.log",
 		"/var/log/nginx/access.2.log.gz",
 	}
-	
+
 	tracker.AddRotationFiles(rotationFiles...)
-	
+
 	progress := tracker.GetProgress()
 	if progress.TotalFiles != 5 {
 		t.Errorf("Expected 5 files after AddRotationFiles, got %d", progress.TotalFiles)
@@ -646,11 +658,11 @@ func TestRotationLogSupport(t *testing.T) {
 	// Verify compression was detected correctly
 	files := tracker.GetAllFiles()
 	expectedCompression := map[string]bool{
-		"/var/log/nginx/access.log":       false,
-		"/var/log/nginx/access.log.1":     false,
-		"/var/log/nginx/access.log.2.gz":  true,
-		"/var/log/nginx/access.1.log":     false,
-		"/var/log/nginx/access.2.log.gz":  true,
+		"/var/log/nginx/access.log":      false,
+		"/var/log/nginx/access.log.1":    false,
+		"/var/log/nginx/access.log.2.gz": true,
+		"/var/log/nginx/access.1.log":    false,
+		"/var/log/nginx/access.2.log.gz": true,
 	}
 
 	for filePath, expectedComp := range expectedCompression {
@@ -659,7 +671,7 @@ func TestRotationLogSupport(t *testing.T) {
 			if file.FilePath == filePath {
 				found = true
 				if file.IsCompressed != expectedComp {
-					t.Errorf("File %s: expected compressed=%v, got compressed=%v", 
+					t.Errorf("File %s: expected compressed=%v, got compressed=%v",
 						filePath, expectedComp, file.IsCompressed)
 				}
 				break
@@ -668,5 +680,26 @@ func TestRotationLogSupport(t *testing.T) {
 		if !found {
 			t.Errorf("File %s not found in tracker", filePath)
 		}
+	}
+}
+
+func TestEstimateFileLines_OutsideTheWhitelist(t *testing.T) {
+	// A file outside the log directories is never read: the estimate falls
+	// back to about 150 bytes per line.
+	testFile := filepath.Join(t.TempDir(), "test.log")
+	content := ""
+	for range 100 {
+		content += "This is a test log line with some content to make it realistic\n"
+	}
+	if err := os.WriteFile(testFile, []byte(content), 0o644); err != nil {
+		t.Fatalf("Failed to create test file: %v", err)
+	}
+
+	estimatedLines, err := EstimateFileLines(context.Background(), testFile, int64(len(content)), false)
+	if err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+	if want := int64(len(content)) / 150; estimatedLines != want {
+		t.Errorf("Estimated lines %d, want the fallback %d", estimatedLines, want)
 	}
 }

@@ -1,10 +1,56 @@
-import type { Settings } from '@/api/settings'
-import settings from '@/api/settings'
+import type { SavableSettingsSection, Settings } from '@/api/settings'
+import type { CosyError } from '@/lib/http/types'
+import settings, { SAVABLE_SETTINGS_SECTIONS } from '@/api/settings'
 import { use2FAModal } from '@/components/TwoFA'
-import { useSettingsStore } from '@/pinia'
+import { useMFAManagement } from '@/components/TwoFA/useMFAManagement'
+import { useGlobalApp } from '@/composables/useGlobalApp'
+import { isTwoFactorCancelled, translateError } from '@/lib/http/error'
+import { normalizeHttpError } from '@/lib/http/normalizeError'
+import { useSettingsStore, useUserStore } from '@/pinia'
+import { collectChangedPaths, copyPaths } from '@/utils/changedPaths'
+import { tabSettingsSections } from '../sections'
+
+// Settings are plain JSON, so a JSON round trip is a safe deep clone.
+function cloneSettings<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value))
+}
+
+function isSavableSection(value: string): value is SavableSettingsSection {
+  return (SAVABLE_SETTINGS_SECTIONS as readonly string[]).includes(value)
+}
+
+// Data a tab stores outside the settings file, saved together with it.
+interface TabSaver {
+  save: () => Promise<string | undefined>
+  // Dot path reported as changed while isDirty is true, such as openai.chat_models.
+  path?: string
+  isDirty?: () => boolean
+  discard?: () => void
+}
+
+// Flattens a validation error map such as {ip_white_list: {0: "ip"}} into the
+// paths of the invalid fields.
+function invalidFieldPaths(errors: unknown, prefix = ''): string[] {
+  if (!errors || typeof errors !== 'object') {
+    return prefix
+      ? [prefix]
+      : []
+  }
+
+  return Object.entries(errors).flatMap(([key, value]) =>
+    invalidFieldPaths(value, prefix
+      ? `${prefix}.${key}`
+      : key))
+}
+
+interface SectionSaveResult {
+  section: SavableSettingsSection
+  error?: string
+}
 
 const useSystemSettingsStore = defineStore('systemSettings', () => {
-  const { message } = App.useApp()
+  const { message } = useGlobalApp()
+  const authorizeMFA = useMFAManagement()
 
   const data = ref<Settings>({
     app: {
@@ -21,10 +67,16 @@ const useSystemSettingsStore = defineStore('systemSettings', () => {
       enable_h2: false,
       enable_h3: false,
     },
+    listener: {
+      unix_socket: '',
+      socket_mode: '',
+    },
     database: {
       name: '',
     },
     auth: {
+      mfa_required: false,
+      mfa_required_for_sso: false,
       ip_white_list: [],
       ban_threshold_minutes: 10,
       max_attempts: 10,
@@ -45,16 +97,17 @@ const useSystemSettingsStore = defineStore('systemSettings', () => {
       redirect_uri: '',
       scopes: '',
       identifier: '',
+      trust_unverified_email: false,
     },
     cert: {
       email: '',
       ca_dir: '',
-      renewal_interval: 7,
-      recursive_nameservers: [],
+      renewal_interval: 30,
       http_challenge_port: '9180',
     },
     http: {
       github_proxy: '',
+      http_proxy: '',
       insecure_skip_verify: false,
     },
     logrotate: {
@@ -67,6 +120,7 @@ const useSystemSettingsStore = defineStore('systemSettings', () => {
       error_log_path: '',
       config_dir: '',
       config_path: '',
+      sbin_path: '',
       log_dir_white_list: [],
       pid_path: '',
       test_config_cmd: '',
@@ -78,10 +132,13 @@ const useSystemSettingsStore = defineStore('systemSettings', () => {
     nginx_log: {
       indexing_enabled: false,
       index_path: '',
+      index_custom_mmdb: '',
+      geo_map_path: '',
     },
     node: {
       name: '',
       secret: '',
+      instance_id: '',
       skip_installation: false,
       demo: false,
       icp_number: '',
@@ -105,38 +162,232 @@ const useSystemSettingsStore = defineStore('systemSettings', () => {
       rpid: '',
       rp_origins: [],
     },
+    site_check: {
+      enabled: true,
+      concurrency: 5,
+      interval_seconds: 300,
+    },
+    upstream_check: {
+      enabled: true,
+      interval_seconds: 30,
+    },
   })
   const errors = ref<Record<string, Record<string, string>>>({})
+  const savedEnableHTTPS = ref(false)
+  const isSaving = ref(false)
+  const isLoaded = ref(false)
+  // Copy of the settings as loaded or last saved, used to find unsaved changes.
+  const snapshot = ref<Settings>()
 
-  function getSettings() {
-    settings.get().then(r => {
-      data.value = r
-    })
+  // Saves a tab runs besides its settings sections, for data stored outside
+  // the settings file. Each resolves to an error message, or undefined.
+  const tabSavers = shallowReactive(new Map<string, TabSaver>())
+
+  function registerTabSaver(tab: string, saver: TabSaver | TabSaver['save']) {
+    const entry = typeof saver === 'function'
+      ? { save: saver }
+      : saver
+    tabSavers.set(tab, entry)
+    return () => {
+      if (tabSavers.get(tab) === entry)
+        tabSavers.delete(tab)
+    }
   }
 
-  async function save() {
-    if (!data.value)
+  const dirtyTabSavers = computed(() => [
+    ...tabSavers.entries(),
+  ]
+    .filter(([, saver]) => saver.isDirty?.()))
+
+  const changedPaths = computed(() => {
+    const paths = snapshot.value
+      ? collectChangedPaths(snapshot.value, data.value)
+      : []
+    for (const [tab, saver] of dirtyTabSavers.value)
+      paths.push(saver.path ?? tab)
+    return paths
+  })
+  const isDirty = computed(() => changedPaths.value.length > 0)
+
+  // Savable sections that hold at least one unsaved change.
+  const dirtySections = computed(() => {
+    const sections = new Set<SavableSettingsSection>()
+    for (const path of changedPaths.value) {
+      const section = path.split('.')[0]
+      if (isSavableSection(section))
+        sections.add(section)
+    }
+    return [...sections]
+  })
+
+  async function getSettings(): Promise<boolean> {
+    try {
+      const r = await settings.get()
+      savedEnableHTTPS.value = r.server.enable_https
+      data.value = r
+      snapshot.value = cloneSettings(r)
+      errors.value = {}
+      isLoaded.value = true
+      return true
+    }
+    catch (err) {
+      console.error('Failed to load settings:', err)
+      return false
+    }
+  }
+
+  function normalizeBeforeSave() {
+    data.value.cert.http_challenge_port = data.value.cert.http_challenge_port.toString()
+  }
+
+  async function saveSection(section: SavableSettingsSection): Promise<SectionSaveResult> {
+    try {
+      const r = await settings.saveSection(section, data.value[section], { skipErrHandling: true })
+      data.value[section] = r as never
+      if (snapshot.value)
+        snapshot.value[section] = cloneSettings(r) as never
+      delete errors.value[section]
+      return { section }
+    }
+    catch (err) {
+      if (isTwoFactorCancelled(err))
+        return { section, error: '' }
+
+      const cosyError = normalizeHttpError(err) as CosyError & { errors?: Record<string, string> }
+      errors.value[section] = cosyError.errors ?? {}
+
+      // Not every tab shows field errors inline, so name the fields
+      const fields = invalidFieldPaths(cosyError.errors)
+      if (fields.length) {
+        return {
+          section,
+          error: $gettext('Invalid settings: %{fields}', {
+            fields: fields.join(', '),
+          }),
+        }
+      }
+
+      return { section, error: await translateError(cosyError) }
+    }
+  }
+
+  // Saves the given sections, or every section with unsaved changes. Each
+  // section is its own request, so a failure is reported against the fields
+  // it belongs to and the sections that did save stay saved.
+  async function save(tab?: string) {
+    const sections = tab
+      ? tabSettingsSections(tab)
+      : dirtySections.value
+    const savers = tab
+      ? [
+          tabSavers.get(tab),
+        ].filter((saver): saver is TabSaver => !!saver)
+      : dirtyTabSavers.value.map(([, saver]) => saver)
+    if (!data.value || isSaving.value || (sections.length === 0 && savers.length === 0))
       return
 
-    // fix type
-    data.value.cert.http_challenge_port = data.value.cert.http_challenge_port.toString()
+    const hasMFAPolicyChanged = sections.includes('auth') && snapshot.value
+      && (data.value.auth.mfa_required !== snapshot.value.auth.mfa_required
+        || data.value.auth.mfa_required_for_sso !== snapshot.value.auth.mfa_required_for_sso)
+    if (hasMFAPolicyChanged && !await authorizeMFA())
+      return
+
+    normalizeBeforeSave()
 
     const otpModal = use2FAModal()
 
-    otpModal.open().then(() => {
-      settings.save(data.value!).then(r => {
-        const settingsStore = useSettingsStore()
-        const { server_name } = storeToRefs(settingsStore)
-        if (!settingsStore.is_remote)
-          server_name.value = r?.server?.name ?? ''
-        data.value = r
-        message.success($gettext('Save successfully'))
-        errors.value = {}
-      })
-    })
+    try {
+      await otpModal.open()
+    }
+    catch {
+      // User cancelled 2FA or the preflight check failed — abort save silently
+      return
+    }
+
+    const hasHTTPSChanged = sections.includes('server')
+      && data.value.server.enable_https !== savedEnableHTTPS.value
+
+    isSaving.value = true
+    try {
+      const [results, saverErrors] = await Promise.all([
+        Promise.all(sections.map(saveSection)),
+        Promise.all(savers.map(saver => saver.save())),
+      ])
+      const failed: { error?: string }[] = results.filter(result => result.error !== undefined)
+      for (const error of saverErrors) {
+        if (error !== undefined)
+          failed.push({ error })
+      }
+
+      // A dismissed 2FA prompt is not an error worth reporting
+      if (failed.some(result => result.error === ''))
+        return
+
+      if (failed.length) {
+        failed.forEach(result => message.error(result.error!))
+        return
+      }
+
+      // The reminder for accounts without a second factor follows the policy.
+      if (hasMFAPolicyChanged)
+        void useUserStore().refreshTwoFAStatus()
+
+      const settingsStore = useSettingsStore()
+      const { server_name } = storeToRefs(settingsStore)
+      if (sections.includes('node') && !settingsStore.is_remote)
+        server_name.value = data.value.node.name
+
+      if (sections.includes('server')) {
+        savedEnableHTTPS.value = data.value.server.enable_https
+
+        const expectedProtocol = data.value.server.enable_https ? 'https:' : 'http:'
+        if (hasHTTPSChanged && window.location.protocol !== expectedProtocol) {
+          const redirectURL = new URL(window.location.href)
+          redirectURL.protocol = expectedProtocol
+          window.location.replace(redirectURL)
+          return
+        }
+      }
+
+      message.success($gettext('Save successfully'))
+    }
+    finally {
+      isSaving.value = false
+    }
   }
 
-  return { data, errors, getSettings, save }
+  // Drops every unsaved change and restores the loaded values.
+  function discard() {
+    if (!snapshot.value)
+      return
+    data.value = cloneSettings(snapshot.value)
+    for (const saver of tabSavers.values())
+      saver.discard?.()
+    errors.value = {}
+  }
+
+  // Marks the given paths as saved after a flow that stores them on its own,
+  // such as the nginx control editor, without hiding other pending changes.
+  function markSaved(paths: string[]) {
+    if (!snapshot.value)
+      return
+    copyPaths(snapshot.value, data.value, paths)
+  }
+
+  return {
+    data,
+    errors,
+    snapshot,
+    isSaving,
+    isLoaded,
+    changedPaths,
+    isDirty,
+    registerTabSaver,
+    getSettings,
+    save,
+    discard,
+    markSaved,
+  }
 })
 
 export default useSystemSettingsStore

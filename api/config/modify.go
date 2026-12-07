@@ -5,8 +5,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/0xJacky/Nginx-UI/api"
 	"github.com/0xJacky/Nginx-UI/internal/config"
-	"github.com/0xJacky/Nginx-UI/internal/helper"
+	"github.com/0xJacky/Nginx-UI/internal/nginx"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/query"
 	"github.com/gin-gonic/gin"
@@ -24,6 +25,10 @@ func EditConfig(c *gin.Context) {
 		Path          string   `json:"path"`
 		SyncOverwrite bool     `json:"sync_overwrite"`
 		SyncNodeIds   []uint64 `json:"sync_node_ids"`
+		// AllowRestrictedDirectives asks to keep the restricted js_*, perl*
+		// and load_module statements in the content. It is honoured only for
+		// an interactive administrator with a verified two-factor session.
+		AllowRestrictedDirectives bool `json:"allow_restricted_directives"`
 	}
 	if !cosy.BindAndValid(c, &json) {
 		return
@@ -35,17 +40,31 @@ func EditConfig(c *gin.Context) {
 		return
 	}
 
-	if !helper.FileExists(absPath) {
+	exists, err := nginx.Exists(absPath)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+	if !exists {
 		c.JSON(http.StatusNotFound, gin.H{
 			"message": "file not found",
 		})
 		return
 	}
 
+	if rejectManagedSiteFile(c, absPath) {
+		return
+	}
+
 	content := json.Content
-	err = config.ValidateConfigFile(absPath, content)
-	if err != nil {
-		cosy.ErrHandler(c, err)
+	allowRestricted := api.AllowRestrictedDirectives(c, json.AllowRestrictedDirectives)
+
+	// Validated before the database work below, so a rejected content leaves
+	// neither the file nor the configuration record touched. config.Save
+	// validates again with the same decision, which keeps the guarantee for
+	// its other callers.
+	if err = config.ValidateConfigFileWithRestricted(absPath, content, allowRestricted); err != nil {
+		api.ConfigSaveError(c, absPath, content, err)
 		return
 	}
 
@@ -72,11 +91,16 @@ func EditConfig(c *gin.Context) {
 	cfg.SyncNodeIds = json.SyncNodeIds
 	cfg.SyncOverwrite = json.SyncOverwrite
 
-	err = config.Save(absPath, content, cfg)
+	err = config.SaveWithOptions(c.Request.Context(), absPath, content, cfg, config.SaveOptions{
+		UserName:                  api.ActorName(c),
+		AllowRestrictedDirectives: allowRestricted,
+	})
 	if err != nil {
-		cosy.ErrHandler(c, err)
+		api.ConfigSaveError(c, absPath, content, err)
 		return
 	}
+
+	api.RecordRestrictedDirectiveSave(c, absPath, content, allowRestricted)
 
 	c.JSON(http.StatusOK, config.Config{
 		Name:          filepath.Base(absPath),

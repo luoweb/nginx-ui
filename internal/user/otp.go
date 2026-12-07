@@ -1,21 +1,15 @@
 package user
 
 import (
-	"bytes"
-	"crypto/sha1"
-	"encoding/hex"
 	"fmt"
 	"time"
 
 	"github.com/0xJacky/Nginx-UI/internal/cache"
 	"github.com/0xJacky/Nginx-UI/internal/crypto"
-	"github.com/0xJacky/Nginx-UI/internal/notification"
 	"github.com/0xJacky/Nginx-UI/model"
-	"github.com/0xJacky/Nginx-UI/query"
+	"github.com/0xJacky/Nginx-UI/settings"
 	"github.com/google/uuid"
 	"github.com/pquerna/otp/totp"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 type OTPVerificationResult struct {
@@ -23,105 +17,94 @@ type OTPVerificationResult struct {
 }
 
 func VerifyOTP(user *model.User, otp, recoveryCode string) (result OTPVerificationResult, err error) {
-	if otp != "" {
-		decrypted, err := crypto.AesDecrypt(user.OTPSecret)
-		if err != nil {
-			return result, err
-		}
-
-		if ok := totp.Validate(otp, string(decrypted)); !ok {
-			return result, ErrOTPCode
-		}
-	} else {
-		// get user from db
-		u := query.User
-		user, err = u.Where(u.ID.Eq(user.ID)).First()
-		if err != nil {
-			return result, err
-		}
-
-		// legacy recovery code compatibility path
-		if !user.RecoveryCodeGenerated() {
-			err = model.UseDB().Transaction(func(tx *gorm.DB) error {
-				var lockedUser model.User
-				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&lockedUser, user.ID).Error; err != nil {
-					return err
-				}
-
-				if lockedUser.OTPSecret == nil {
-					return ErrTOTPNotEnabled
-				}
-
-				if lockedUser.RecoveryCodeGenerated() || lockedUser.RecoveryCodes.LegacyRecoveryCodeUsedAt != nil {
-					return ErrRecoveryCode
-				}
-
-				recoverCode, err := hex.DecodeString(recoveryCode)
-				if err != nil || len(recoverCode) != sha1.Size {
-					return ErrRecoveryCode
-				}
-
-				k := sha1.Sum(lockedUser.OTPSecret)
-				if !bytes.Equal(k[:], recoverCode) {
-					return ErrRecoveryCode
-				}
-
-				t := time.Now().Unix()
-				lockedUser.RecoveryCodes.LegacyRecoveryCodeUsedAt = &t
-				if err := tx.Model(&lockedUser).Select("recovery_codes").Updates(&lockedUser).Error; err != nil {
-					return err
-				}
-
-				result.UsedLegacyRecoveryCode = true
-				return nil
-			})
-			return result, err
-		}
-
-		// check recovery code
-		usedCount := 0
-		verified := false
-		for _, code := range user.RecoveryCodes.Codes {
-			if !verified && code.Code == recoveryCode && code.UsedTime == nil {
-				t := time.Now().Unix()
-				code.UsedTime = &t
-				_, err = u.Where(u.ID.Eq(user.ID)).Updates(user)
-				if err != nil {
-					return result, err
-				}
-				verified = true
-			}
-			if code.UsedTime != nil {
-				usedCount++
-			}
-		}
-		if !verified {
-			return result, ErrRecoveryCode
-		}
-		if usedCount == len(user.RecoveryCodes.Codes) {
-			notification.Warning("All Recovery Codes Have Been Used", "Please generate new recovery codes in the preferences immediately to prevent lockout.", nil)
-		}
-		return result, nil
+	if otp == "" {
+		return verifyRecoveryCode(user, recoveryCode)
 	}
-	return
+	decrypted, err := crypto.AesDecrypt(user.OTPSecret)
+	if err != nil {
+		return result, err
+	}
+	if !totp.Validate(otp, string(decrypted)) {
+		return result, ErrOTPCode
+	}
+	return result, nil
 }
 
 func secureSessionIDCacheKey(sessionId string) string {
 	return fmt.Sprintf("2fa_secure_session:_%s", sessionId)
 }
 
-func SetSecureSessionID(userId uint64) (sessionId string) {
+// DefaultSecureSessionDuration is the fallback two factor session window when
+// no valid timeout is configured. See secure_session.go and secure_session_dev.go.
+const DefaultSecureSessionDuration = time.Duration(settings.DefaultSecureSessionTimeoutMinutes) * time.Minute
+
+const maxSecureSessionTimeoutMinutes = int((1<<63 - 1) / int64(time.Minute))
+
+func configuredSecureSessionDuration() time.Duration {
+	minutes := settings.AuthSettings.SecureSessionTimeoutMinutes
+	if minutes <= 0 || minutes > maxSecureSessionTimeoutMinutes {
+		return DefaultSecureSessionDuration
+	}
+	return time.Duration(minutes) * time.Minute
+}
+
+func SetSecureSessionID(userId uint64, versions ...uint64) (sessionId string) {
 	sessionId = uuid.NewString()
-	cache.Set(secureSessionIDCacheKey(sessionId), userId, 10*time.Minute)
+	version, _ := secureSessionMFAVersion(userId)
+	if len(versions) > 0 {
+		version = versions[0]
+	}
+	storeSecureSession(sessionId, userId, version, SecureSessionDuration())
 
 	return
 }
 
 func VerifySecureSessionID(sessionId string, userId uint64) bool {
-	if v, ok := cache.Get(secureSessionIDCacheKey(sessionId)); ok {
-		if v.(uint64) == userId {
-			return true
-		}
+	parsedSessionID, err := uuid.Parse(sessionId)
+	if err != nil || parsedSessionID.String() != sessionId {
+		return false
 	}
-	return false
+
+	storedUserID, ok := lookupSecureSession(sessionId)
+	if !ok || storedUserID != userId {
+		return false
+	}
+	if model.UseDB() == nil {
+		return true
+	}
+	version, err := secureSessionMFAVersion(userId)
+	if err != nil {
+		return false
+	}
+	storedVersion, _ := cache.Get(secureSessionIDCacheKey(sessionId) + ":version")
+	if storedVersion == nil {
+		return version == 0
+	}
+	return storedVersion == version
+}
+
+// setCachedSecureSession and lookupCachedSecureSession back the release build
+// and act as the fallback for the dev build before the database is ready.
+func setCachedSecureSession(sessionId string, userId uint64, ttl time.Duration, versions ...uint64) {
+	cache.Set(secureSessionIDCacheKey(sessionId), userId, ttl)
+	version, err := secureSessionMFAVersion(userId)
+	if len(versions) > 0 {
+		version, err = versions[0], nil
+	}
+	if err == nil {
+		cache.Set(secureSessionIDCacheKey(sessionId)+":version", version, ttl)
+	}
+}
+
+func lookupCachedSecureSession(sessionId string) (uint64, bool) {
+	key := secureSessionIDCacheKey(sessionId)
+	v, ok := cache.Get(key)
+	if !ok {
+		return 0, false
+	}
+	userId, ok := v.(uint64)
+	if !ok {
+		cache.Del(key)
+	}
+	return userId, ok
 }

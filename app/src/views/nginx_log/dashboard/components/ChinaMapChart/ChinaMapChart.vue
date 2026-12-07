@@ -1,19 +1,23 @@
 <script setup lang="ts">
 import type { EChartsOption } from 'echarts'
-import { ReloadOutlined } from '@ant-design/icons-vue'
+import { LeftOutlined, ReloadOutlined } from '@antdv-next/icons'
 import { MapChart } from 'echarts/charts'
 import { LegendComponent, TitleComponent, TooltipComponent, VisualMapComponent } from 'echarts/components'
 import { registerMap, use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
 import { storeToRefs } from 'pinia'
 import VChart from 'vue-echarts'
+import nginx_log from '@/api/nginx_log'
 import { useSettingsStore } from '@/pinia'
-import china from './china.json'
 
 const props = defineProps<{
   data: ChinaMapData[] | null
   loading: boolean
   hideCard?: boolean
+  geoMapPathConfigured?: boolean
+  logPath: string
+  startTime: number
+  endTime: number
 }>()
 
 const emit = defineEmits<{
@@ -21,7 +25,14 @@ const emit = defineEmits<{
 }>()
 
 // Register ECharts components
-use([MapChart, TitleComponent, TooltipComponent, LegendComponent, VisualMapComponent, CanvasRenderer])
+use([
+  MapChart,
+  TitleComponent,
+  TooltipComponent,
+  LegendComponent,
+  VisualMapComponent,
+  CanvasRenderer,
+])
 
 interface CityData {
   name: string
@@ -36,15 +47,171 @@ interface ChinaMapData {
   cities?: CityData[]
 }
 
+// Local boundary API for national and province-level GeoJSON.
+const CITY_BOUND_API = '/api/nginx_log/geo/boundary'
+const ALIYUN_BOUND_API = 'https://geo.datav.aliyun.com/areas_v3/bound'
+
+function boundarySources(path: string): string[] {
+  const local = `${CITY_BOUND_API}/${path}`
+  const aliyun = `${ALIYUN_BOUND_API}/${path}`
+
+  if (props.geoMapPathConfigured)
+    return [local, aliyun]
+
+  return [aliyun, local]
+}
+
+async function fetchBoundary(path: string): Promise<unknown> {
+  const sources = boundarySources(path)
+  let lastError: Error | null = null
+
+  for (const url of sources) {
+    try {
+      const isCDN = url.startsWith(ALIYUN_BOUND_API)
+      const res = await fetch(url, isCDN
+        ? { referrerPolicy: 'no-referrer' }
+        : undefined)
+      if (!res.ok)
+        throw new Error(`boundary request failed: ${res.status}`)
+
+      return await res.json()
+    }
+    catch (error) {
+      lastError = error instanceof Error
+        ? error
+        : new Error(String(error))
+    }
+  }
+
+  throw lastError ?? new Error('failed to load boundary data')
+}
+
 const settings = useSettingsStore()
 const { theme } = storeToRefs(settings)
+const { message } = useGlobalApp()
 
-// Table data for top 10 provinces
+// Drill-down state: null means showing the province-level China map.
+interface DrilldownState {
+  name: string
+  adcode: string
+  mapName: string
+}
+const drilldown = ref<DrilldownState | null>(null)
+const drillLoading = ref(false)
+const cityChartData = ref<CityData[]>([])
+const cityTopData = ref<CityData[]>([])
+const customMMDBMode = ref(false)
+const isChinaMapLoaded = ref(false)
+
+// Cache of already-fetched/registered city-level maps, keyed by adcode.
+const registeredCityMaps = new Map<string, string[]>()
+const provinceAdcodes = new Map<string, string>()
+
+function findProvinceAdcode(name: string): string | null {
+  return provinceAdcodes.get(name) ?? null
+}
+
+function normalizeProvinceName(name: string): string {
+  return name.replace(/(壮族自治区|回族自治区|维吾尔自治区|特别行政区|自治区|省|市)$/, '')
+}
+
+async function loadChinaMap() {
+  try {
+    const geojson = await fetchBoundary('100000_full.json') as {
+      features: Array<{ properties: { name: string, adcode?: string | number } }>
+    }
+
+    for (const feature of geojson.features) {
+      const name = normalizeProvinceName(feature.properties.name)
+      feature.properties.name = name
+      if (feature.properties.adcode !== undefined)
+        provinceAdcodes.set(name, String(feature.properties.adcode))
+    }
+
+    registerMap('china', geojson as unknown as Parameters<typeof registerMap>[1])
+    isChinaMapLoaded.value = true
+  }
+  catch {
+    message.error($gettext('Failed to load China map data'))
+  }
+}
+
+// City boundary feature names carry administrative suffixes (市/县/州/盟/地区)
+// that our aggregated city data does not, so match by prefix instead of equality.
+function matchCityName(rawName: string, featureNames: string[]): string {
+  return featureNames.find(f => f === rawName || f.startsWith(rawName)) ?? rawName
+}
+
+async function drillIntoProvince(name: string) {
+  if (drillLoading.value || drilldown.value?.name === name)
+    return
+
+  const adcode = findProvinceAdcode(name)
+  if (!adcode)
+    return
+
+  drillLoading.value = true
+  try {
+    const mapName = `china-city-${adcode}`
+    let featureNames = registeredCityMaps.get(adcode)
+
+    const [cityStats] = await Promise.all([
+      nginx_log.getChinaCityMapData({
+        path: props.logPath,
+        start_time: props.startTime,
+        end_time: props.endTime,
+        province: name,
+      }),
+      (async () => {
+        if (featureNames)
+          return
+        const geojson = await fetchBoundary(`${encodeURIComponent(adcode)}_full.json`) as {
+          features: Array<{ properties: { name: string } }>
+        }
+        registerMap(mapName, geojson as unknown as Parameters<typeof registerMap>[1])
+        featureNames = geojson.features.map(f => f.properties.name)
+        registeredCityMaps.set(adcode, featureNames)
+      })(),
+    ])
+
+    cityChartData.value = cityStats.data.map(city => ({
+      ...city,
+      name: matchCityName(city.name, featureNames!),
+    }))
+    cityTopData.value = cityStats.top_data ?? []
+    customMMDBMode.value = Boolean(cityStats.custom_mmdb_mode)
+    drilldown.value = { name, adcode, mapName }
+  }
+  catch {
+    message.error($gettext('Failed to load city map data'))
+  }
+  finally {
+    drillLoading.value = false
+  }
+}
+
+function backToProvinces() {
+  drilldown.value = null
+  cityChartData.value = []
+  cityTopData.value = []
+  customMMDBMode.value = false
+}
+
+// Reset drill-down whenever fresh data arrives so stale city data is never shown.
+watch(() => props.data, () => backToProvinces())
+
+// Table data for top 10 provinces, or top 10 cities once drilled into a province.
 const tableData = computed(() => {
-  if (!props.data || props.data.length === 0)
+  const source = drilldown.value
+    ? (cityTopData.value.length > 0
+        ? cityTopData.value
+        : cityChartData.value)
+    : props.data
+
+  if (!source || source.length === 0)
     return []
 
-  return props.data.slice(0, 10).map(item => ({
+  return source.slice(0, 10).map(item => ({
     key: item.name,
     province: item.name,
     value: item.value,
@@ -52,11 +219,29 @@ const tableData = computed(() => {
   }))
 })
 
+const cityColumnTitle = computed(() => {
+  if (!drilldown.value)
+    return $gettext('Province / Region')
+
+  return customMMDBMode.value
+    ? $gettext('City / C1 / C2 / C3 / C4')
+    : $gettext('City')
+})
+
+const cityTopTitle = computed(() => {
+  if (!drilldown.value)
+    return $gettext('Top 10 Provinces / Regions')
+
+  return customMMDBMode.value
+    ? $gettext('Top 10 City Labels (City + C1 + C2 + C3 + C4)')
+    : $gettext('Top 10 Cities')
+})
+
 // Table columns
 const columns = computed(() => {
   return [
     {
-      title: $gettext('Province / Region'),
+      title: cityColumnTitle.value,
       dataIndex: 'province',
       key: 'province',
     },
@@ -66,7 +251,7 @@ const columns = computed(() => {
       key: 'value',
       align: 'right' as const,
       sorter: (a: Record<string, unknown>, b: Record<string, unknown>) => (a.value as number) - (b.value as number),
-      customRender: ({ text }) => `${text.toLocaleString()}`,
+      render: (value: number) => `${value.toLocaleString()}`,
     },
     {
       title: $gettext('Percentage'),
@@ -74,60 +259,88 @@ const columns = computed(() => {
       key: 'percent',
       align: 'right' as const,
       sorter: (a: Record<string, unknown>, b: Record<string, unknown>) => Number.parseFloat(a.percent as string) - Number.parseFloat(b.percent as string),
-      customRender: ({ text }: { text: string }) => `${text}%`,
+      render: (value: string) => `${value}%`,
     },
   ]
 })
 
 const chartRef = useTemplateRef<InstanceType<typeof VChart>>('chartRef')
 
-// Register China map on component mount
+// Load China map from Alibaba Cloud DataV on component mount.
 onMounted(() => {
-  registerMap('china', china as unknown as Parameters<typeof registerMap>[1])
+  void loadChinaMap()
 })
 
 const fontColor = computed(() => {
-  return theme.value === 'dark' ? '#b4b4b4' : '#333'
+  return theme.value === 'dark'
+    ? '#b4b4b4'
+    : '#333'
 })
 
 const backgroundColor = computed(() => {
-  return theme.value === 'dark' ? 'transparent' : '#fff'
+  return theme.value === 'dark'
+    ? 'transparent'
+    : '#fff'
 })
 
 // Color scheme for visualMap - brighter colors for dark mode to maintain visibility
 const visualMapColors = computed(() => {
   return theme.value === 'dark'
-    ? ['#612500', '#ad4e00', '#d4380d', '#ff7a45', '#ffbb96'] // Dark mode: visible orange gradient
-    : ['#fff2e8', '#ffbb96', '#ff7a45', '#fa541c', '#d4380d'] // Light mode: original colors
+    ? [
+        '#612500',
+        '#ad4e00',
+        '#d4380d',
+        '#ff7a45',
+        '#ffbb96',
+      ] // Dark mode: visible orange gradient
+    : [
+        '#fff2e8',
+        '#ffbb96',
+        '#ff7a45',
+        '#fa541c',
+        '#d4380d',
+      ] // Light mode: original colors
 })
 
 // Default area color for regions without data
 const areaColor = computed(() => {
-  return theme.value === 'dark' ? '#2a2a2a' : '#f5f5f5'
+  return theme.value === 'dark'
+    ? '#2a2a2a'
+    : '#f5f5f5'
 })
 
 // Tooltip style for dark mode
 const tooltipBgColor = computed(() => {
-  return theme.value === 'dark' ? 'rgba(50, 50, 50, 0.9)' : 'rgba(255, 255, 255, 0.9)'
+  return theme.value === 'dark'
+    ? 'rgba(50, 50, 50, 0.9)'
+    : 'rgba(255, 255, 255, 0.9)'
 })
 
 const tooltipBorderColor = computed(() => {
-  return theme.value === 'dark' ? '#555' : '#ccc'
+  return theme.value === 'dark'
+    ? '#555'
+    : '#ccc'
 })
 
 const tooltipTextColor = computed(() => {
-  return theme.value === 'dark' ? '#e0e0e0' : '#333'
+  return theme.value === 'dark'
+    ? '#e0e0e0'
+    : '#333'
 })
 
 const mapOption = computed((): EChartsOption => {
-  if (!props.data) {
+  // Outside drilldown, wait for the registered map and require province data.
+  if (!drilldown.value && (!isChinaMapLoaded.value || !props.data || props.data.length === 0)) {
     return {}
   }
 
-  const maxValue = Math.max(...props.data.map(item => item.value))
+  const source = drilldown.value ? cityChartData.value : props.data!
+  const maxValue = source.length > 0
+    ? Math.max(...source.map(item => item.value))
+    : 0
 
   // Convert data for ECharts map
-  const chartData = props.data.map(item => ({
+  const chartData = source.map(item => ({
     name: item.name,
     value: item.value,
   }))
@@ -143,7 +356,7 @@ const mapOption = computed((): EChartsOption => {
       },
       formatter: params => {
         if (params.data) {
-          const item = props.data?.find(d => d.name === params.data.name)
+          const item = source.find(d => d.name === params.data.name)
           if (item) {
             return `
                 <div style="font-size: 14px;">
@@ -162,7 +375,10 @@ const mapOption = computed((): EChartsOption => {
       max: maxValue,
       left: 'left',
       top: 'bottom',
-      text: [$gettext('High'), $gettext('Low')],
+      text: [
+        $gettext('High'),
+        $gettext('Low'),
+      ],
       textStyle: {
         color: fontColor.value,
       },
@@ -175,7 +391,7 @@ const mapOption = computed((): EChartsOption => {
       {
         name: $gettext('Visits'),
         type: 'map',
-        map: 'china',
+        map: drilldown.value ? drilldown.value.mapName : 'china',
         roam: false,
         emphasis: {
           label: {
@@ -183,13 +399,17 @@ const mapOption = computed((): EChartsOption => {
             color: fontColor.value,
           },
           itemStyle: {
-            areaColor: theme.value === 'dark' ? '#5c3a2a' : '#f7d794',
+            areaColor: theme.value === 'dark'
+              ? '#5c3a2a'
+              : '#f7d794',
           },
         },
         data: chartData,
         itemStyle: {
           areaColor: areaColor.value,
-          borderColor: theme.value === 'dark' ? '#555' : '#ddd',
+          borderColor: theme.value === 'dark'
+            ? '#555'
+            : '#ddd',
           borderWidth: 0.5,
         },
       },
@@ -203,13 +423,42 @@ watch(theme, () => {
     chartRef.value.setOption(mapOption.value, true)
   }
 })
+
+// vue-echarts merges option updates by default, which leaves the previous
+// map's geo component cached and renders a blank chart when the series
+// `map` name changes; force a full replace whenever we switch maps.
+watch(() => drilldown.value?.mapName, () => {
+  if (chartRef.value) {
+    chartRef.value.setOption(mapOption.value, true)
+  }
+})
+
+// Clicking a province drills down into its city-level map; already-drilled
+// clicks are ignored since city boundaries have no further children here.
+function handleChartClick(params: { name?: string }) {
+  if (drilldown.value || !params.name)
+    return
+  drillIntoProvince(params.name)
+}
 </script>
 
 <template>
   <ACard v-if="!hideCard" :loading="loading" class="china-map-card">
     <template #title>
       <div class="flex items-center justify-between">
-        <span>{{ $gettext('China Access Map') }}</span>
+        <span class="flex items-center gap-2">
+          <AButton
+            v-if="drilldown"
+            type="text"
+            size="small"
+            @click="backToProvinces"
+          >
+            <template #icon>
+              <LeftOutlined />
+            </template>
+          </AButton>
+          <span>{{ drilldown ? drilldown.name : $gettext('China Access Map') }}</span>
+        </span>
         <AButton
           type="text"
           size="small"
@@ -235,15 +484,17 @@ watch(theme, () => {
           <VChart
             ref="chartRef"
             :option="mapOption"
+            :loading="drillLoading"
             style="height: 500px; width: 100%"
             autoresize
+            @click="handleChartClick"
           />
         </div>
 
         <!-- Table on right (or bottom on small screens) -->
         <div class="lg:col-span-1 flex flex-col justify-center">
           <div class="table-title">
-            {{ $gettext('Top 10 Provinces / Regions') }}
+            {{ cityTopTitle }}
           </div>
           <ATable
             :columns="columns"
@@ -264,6 +515,15 @@ watch(theme, () => {
     </div>
 
     <div v-else class="china-map-container">
+      <div v-if="drilldown" class="flex items-center gap-2 mb-3">
+        <AButton type="text" size="small" @click="backToProvinces">
+          <template #icon>
+            <LeftOutlined />
+          </template>
+        </AButton>
+        <span class="font-medium">{{ drilldown.name }}</span>
+      </div>
+
       <!-- Data layout: side by side on large screens, stacked on small screens -->
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <!-- Map on left (or top on small screens) -->
@@ -271,15 +531,17 @@ watch(theme, () => {
           <VChart
             ref="chartRef"
             :option="mapOption"
+            :loading="drillLoading"
             style="height: 500px; width: 100%"
             autoresize
+            @click="handleChartClick"
           />
         </div>
 
         <!-- Table on right (or bottom on small screens) -->
         <div class="lg:col-span-1 flex flex-col justify-center">
           <div class="table-title">
-            {{ $gettext('Top 10 Provinces / Regions') }}
+            {{ cityTopTitle }}
           </div>
           <ATable
             :columns="columns"

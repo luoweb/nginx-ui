@@ -5,6 +5,7 @@ import extSearchboxUrl from 'ace-builds/src-noconflict/ext-searchbox?url'
 import { VAceEditor } from 'vue3-ace-editor'
 import useCodeCompletion from './CodeCompletion'
 import 'ace-builds/src-noconflict/mode-nginx'
+import 'ace-builds/src-noconflict/mode-json'
 import 'ace-builds/src-noconflict/theme-monokai'
 
 const props = defineProps<{
@@ -13,6 +14,11 @@ const props = defineProps<{
   placeholder?: string
   disableCodeCompletion?: boolean
   noBorderRadius?: boolean
+  lang?: string
+}>()
+
+const emit = defineEmits<{
+  init: [editor: Editor]
 }>()
 
 const content = defineModel<string>('content', { default: '' })
@@ -29,13 +35,16 @@ onMounted(() => {
 const codeCompletion = useCodeCompletion()
 
 async function init(editor: Editor) {
+  emit('init', editor)
   if (props.readonly || props.disableCodeCompletion) {
     return
   }
   codeCompletion.init(editor)
 }
 
-onUnmounted(() => {
+// Before unmount, so the Ace editor (destroyed in VAceEditor's own
+// beforeUnmount) is still alive while completion detaches from it.
+onBeforeUnmount(() => {
   codeCompletion.cleanUp()
 })
 </script>
@@ -43,7 +52,7 @@ onUnmounted(() => {
 <template>
   <VAceEditor
     v-model:value="content"
-    lang="nginx"
+    :lang="props.lang || 'nginx'"
     theme="monokai"
     :style="{
       minHeight: defaultHeight || '100vh',

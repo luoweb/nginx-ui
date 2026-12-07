@@ -1,12 +1,17 @@
 package cert
 
 import (
+	"context"
 	stderrors "errors"
+	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/0xJacky/Nginx-UI/internal/event"
 	"github.com/0xJacky/Nginx-UI/internal/notification"
+	"github.com/0xJacky/Nginx-UI/internal/translation"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/settings"
 	pkgerrors "github.com/pkg/errors"
@@ -16,7 +21,20 @@ import (
 
 const (
 	autoRenewFailureRetryCooldown = 12 * time.Hour
+	// dns01PluginNotifyInterval throttles the "install the plugin" reminder.
+	// Nothing changes until the user acts on it, so one reminder a day is
+	// enough no matter how often the renewal worker runs.
+	dns01PluginNotifyInterval = 24 * time.Hour
 )
+
+var (
+	dns01PluginNotifyMu sync.Mutex
+	dns01PluginNotified = make(map[uint64]time.Time)
+)
+
+// autoCertMu keeps the scheduled pass and the one a newly installed DNS-01
+// plugin starts from renewing the same certificates at the same time.
+var autoCertMu sync.Mutex
 
 func AutoCert() {
 	defer func() {
@@ -26,6 +44,9 @@ func AutoCert() {
 			logger.Errorf("%s\n%s", err, buf)
 		}
 	}()
+	autoCertMu.Lock()
+	defer autoCertMu.Unlock()
+
 	logger.Info("AutoCert Worker Started")
 	autoCertList := model.GetAutoCertList()
 	for _, certModel := range autoCertList {
@@ -70,49 +91,32 @@ func autoCert(certModel *model.Cert) {
 		return
 	}
 
-	certInfo, err := GetCertInfo(certModel.SSLCertificatePath)
+	certificate, err := getCertificate(certModel.SSLCertificatePath)
 	if err != nil {
 		handleAutoRenewFailure(certModel, log, targetName, pkgerrors.Wrap(err, "get certificate info error"))
 		return
 	}
+	certInfo := certificateInfo(certificate)
 
-	// Calculate certificate age (days since NotBefore)
-	certAge := int(time.Since(certInfo.NotBefore).Hours() / 24)
-	// Calculate days until expiration
-	daysUntilExpiration := int(time.Until(certInfo.NotAfter).Hours() / 24)
-	// Calculate total certificate validity period
-	totalValidityDays := int(certInfo.NotAfter.Sub(certInfo.NotBefore).Hours() / 24)
-
-	renewalInterval := settings.CertSettings.GetCertRenewalInterval()
-
-	// For certificates with short validity periods (less than renewal interval),
-	// use early renewal logic to prevent expiration.
-	if totalValidityDays < renewalInterval {
-		// Renew when 2/3 of the certificate's lifetime remains.
-		earlyRenewalThreshold := 2 * totalValidityDays / 3
-		if daysUntilExpiration > earlyRenewalThreshold {
+	renewalThresholdDays := settings.CertSettings.GetCertRenewalInterval()
+	scheduleDecision := getRenewalScheduleDecision(certModel, certificate, now)
+	if scheduleDecision.UsesARI {
+		if !scheduleDecision.Due {
 			return
 		}
-	} else {
-		// For normal certificates with validity >= renewal interval:
-		// skip renewal if certificate age is less than the configured renewal interval.
-		if certAge < renewalInterval {
-			return
-		}
+	} else if !shouldRenewACMECertificate(certInfo, now, renewalThresholdDays) {
+		return
 	}
 
-	payload := &ConfigPayload{
-		CertID:                  certModel.ID,
-		ServerName:              certModel.Domains,
-		ChallengeMethod:         certModel.ChallengeMethod,
-		DNSCredentialID:         certModel.DnsCredentialID,
-		KeyType:                 certModel.GetKeyType(),
-		ACMEUserID:              certModel.ACMEUserID,
-		NotBefore:               certInfo.NotBefore,
-		MustStaple:              certModel.MustStaple,
-		LegoDisableCNAMESupport: certModel.LegoDisableCNAMESupport,
-		RevokeOld:               certModel.RevokeOld,
-	}
+	payload := newAutoRenewPayload(certModel, certInfo, scheduleDecision.ReplacesCertID)
+
+	// Renew in place. The nginx configuration keeps referencing the paths that
+	// were recorded when the certificate was first issued, and nothing rewrites
+	// those directives afterwards, so the renewed material has to overwrite the
+	// very same files. Without this the renewal silently lands in a directory
+	// derived from the current identifiers and key type and nginx goes on
+	// serving the expiring certificate.
+	payload.UseExistingCertificatePaths(certModel.SSLCertificatePath, certModel.SSLCertificateKeyPath)
 
 	if certModel.Resource != nil {
 		payload.Resource = &model.CertificateResource{
@@ -126,20 +130,90 @@ func autoCert(certModel *model.Cert) {
 
 	err = IssueCert(payload, log)
 	if err != nil {
+		if waitForDNS01Plugin(certModel, targetName, err) {
+			return
+		}
+		if isHTTP01ChallengeMethod(payload.ChallengeMethod) {
+			err = appendHTTP01ProbeSummary(err, certModel.Domains, certModel.Filename, log)
+		}
 		handleAutoRenewFailure(certModel, log, targetName, err)
 		return
 	}
 
 	updateAutoRenewStatus(certModel, now, "")
+	notifyCertificateRelocated(targetName, certModel.SSLCertificatePath, payload.GetCertificatePath())
 	notification.Success("Renew Certificate Success", "Certificate %{name} renewed successfully", map[string]any{
 		"name": targetName,
 	})
+	event.PublishCertIssued(certModel.ID, targetName, certModel.Domains, true)
 
 	err = SyncToRemoteServer(certModel)
 	if err != nil {
 		notification.Error("Sync Certificate Error", err.Error(), nil)
 		return
 	}
+}
+
+// newAutoRenewPayload deliberately leaves ConfigName empty, so IssueCert runs
+// no pre-issuance route check for renewals: the check never blocks issuance
+// anyway, and unattended renewals do not need its log. The route is probed
+// only after a failed renewal, to explain the failure.
+func newAutoRenewPayload(certModel *model.Cert, certInfo *Info, replacesCertID string) *ConfigPayload {
+	return &ConfigPayload{
+		CertID:           certModel.ID,
+		ServerName:       certModel.Domains,
+		ChallengeMethod:  certModel.ChallengeMethod,
+		Profile:          certModel.Profile,
+		DNSCredentialID:  certModel.DnsCredentialID,
+		KeyType:          certModel.GetKeyType(),
+		ACMEUserID:       certModel.ACMEUserID,
+		NotBefore:        certInfo.NotBefore,
+		MustStaple:       certModel.MustStaple,
+		ChallengeConfig:  certModel.ChallengeConfig,
+		EnableCommonName: certModel.EnableCommonName,
+		RevokeOld:        certModel.RevokeOld,
+		ReplacesCertID:   replacesCertID,
+	}
+}
+
+// appendHTTP01ProbeSummary probes the HTTP-01 route after a failed renewal
+// (IssueCert has released the lock and the challenge port by then) and
+// appends a short summary to the error, so the notification and the stored
+// last renewal error say whether the challenge route itself is broken.
+// The probe is best effort and never replaces the original error. Like
+// every probe run, it discovers the endpoints of each domain from the
+// effective configuration; configName (the certificate file name) is only a
+// fallback source of listen addresses when nginx -T cannot be read.
+func appendHTTP01ProbeSummary(err error, domains []string, configName string, log *Logger) error {
+	if err == nil || len(domains) == 0 {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), http01ProbeOverallTimeout)
+	defer cancel()
+
+	var summary string
+	// No reload happened just before this probe, so there is nothing to
+	// wait for: a single round (plus the confirmation of a success) suffices.
+	results, probeErr := autoRenewHTTP01Probe(ctx, domains,
+		WithHTTP01ProbeConfigName(configName), WithHTTP01ProbeSettleTimeout(0))
+	if probeErr != nil {
+		summary = "not run: " + probeErr.Error()
+	} else {
+		summary = SummarizeHTTP01ProbeResults(results)
+	}
+	if log != nil {
+		log.Info(translation.C("[Nginx UI] HTTP01 challenge route check after renewal failure: %{summary}", map[string]any{
+			"summary": summary,
+		}))
+	}
+	return fmt.Errorf("%w (HTTP-01 route check: %s)", err, summary)
+}
+
+// autoRenewHTTP01Probe is a test seam for the post-failure route probe.
+var autoRenewHTTP01Probe = ProbeHTTP01Routes
+
+func shouldRenewACMECertificate(info *Info, now time.Time, renewalThresholdDays int) bool {
+	return shouldRenewCertificate(info, now, renewalThresholdDays)
 }
 
 func shouldSkipAutoRenew(certModel *model.Cert, now time.Time) bool {
@@ -166,6 +240,56 @@ func handleAutoRenewFailure(certModel *model.Cert, log *Logger, name string, err
 	updateAutoRenewStatus(certModel, time.Now(), err.Error())
 	notification.Error("Renew Certificate Error", "Certificate %{name} renewal failed: %{error}",
 		buildAutoRenewNotificationDetails(name, err))
+}
+
+// waitForDNS01Plugin handles a renewal that failed only because no enabled
+// plugin provides the DNS-01 challenge, typically right after an upgrade while
+// the DNS-01 plugin is still being installed. No failure is recorded, so the
+// retry cooldown does not hold the certificate back: the plugin manager renews
+// again as soon as the plugin is installed, and every later check retries.
+func waitForDNS01Plugin(certModel *model.Cert, name string, err error) bool {
+	if !isNoDNS01ProviderError(err) {
+		return false
+	}
+	logger.Warnf("Renewal of %s waits for a DNS-01 plugin: %v", name, err)
+	notifyWaitingForDNS01Plugin(certModel, name, err)
+	return true
+}
+
+// notifyWaitingForDNS01Plugin is a seam for tests.
+var notifyWaitingForDNS01Plugin = notifyDNS01PluginUnavailable
+
+// notifyDNS01PluginUnavailable tells the user that the renewal needs a plugin
+// nothing provides, once a day per certificate.
+func notifyDNS01PluginUnavailable(certModel *model.Cert, name string, err error) {
+	if certModel == nil || !isNoDNS01ProviderError(err) {
+		return
+	}
+
+	now := time.Now()
+	dns01PluginNotifyMu.Lock()
+	last, ok := dns01PluginNotified[certModel.ID]
+	if ok && now.Sub(last) < dns01PluginNotifyInterval {
+		dns01PluginNotifyMu.Unlock()
+		return
+	}
+	dns01PluginNotified[certModel.ID] = now
+	dns01PluginNotifyMu.Unlock()
+
+	notification.Error("DNS-01 plugin unavailable",
+		"Certificate %{name} cannot be renewed because no enabled plugin provides the DNS-01 challenge",
+		map[string]any{"name": name})
+}
+
+// isNoDNS01ProviderError matches ErrNoDNS01Provider. Parameterising a cosy
+// error produces a new value rather than wrapping the sentinel, so the scope
+// and the code are what identify it.
+func isNoDNS01ProviderError(err error) bool {
+	var actual, expected *cosy.Error
+	if !stderrors.As(err, &actual) || !stderrors.As(ErrNoDNS01Provider, &expected) {
+		return false
+	}
+	return actual.Scope == expected.Scope && actual.Code == expected.Code
 }
 
 func updateAutoRenewStatus(certModel *model.Cert, at time.Time, renewalError string) {

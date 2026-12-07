@@ -1,6 +1,7 @@
 package site
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,15 +19,22 @@ import (
 // value (still restored on cleanup).
 func setupMaintenanceTestSettings(t *testing.T, nginxConfigDir string) {
 	t.Helper()
+	originalListener := *settings.ListenerSettings
+	t.Cleanup(func() { *settings.ListenerSettings = originalListener })
+	*settings.ListenerSettings = settings.Listener{}
 	originalPort := cSettings.ServerSettings.Port
 	originalHTTPS := cSettings.ServerSettings.EnableHTTPS
 	originalChallengePort := settings.CertSettings.HTTPChallengePort
 	originalConfigDir := settings.NginxSettings.ConfigDir
+	originalBypassIP := settings.NginxSettings.MaintenanceBypassIP
+	originalMaintenanceHost := settings.NginxSettings.MaintenanceHost
 	t.Cleanup(func() {
 		cSettings.ServerSettings.Port = originalPort
 		cSettings.ServerSettings.EnableHTTPS = originalHTTPS
 		settings.CertSettings.HTTPChallengePort = originalChallengePort
 		settings.NginxSettings.ConfigDir = originalConfigDir
+		settings.NginxSettings.MaintenanceBypassIP = originalBypassIP
+		settings.NginxSettings.MaintenanceHost = originalMaintenanceHost
 	})
 
 	if nginxConfigDir != "" {
@@ -35,6 +43,82 @@ func setupMaintenanceTestSettings(t *testing.T, nginxConfigDir string) {
 	cSettings.ServerSettings.Port = 9000
 	cSettings.ServerSettings.EnableHTTPS = false
 	settings.CertSettings.HTTPChallengePort = "9180"
+	settings.NginxSettings.MaintenanceHost = ""
+	settings.NginxSettings.MaintenanceBypassIP = ""
+}
+
+func TestCreateMaintenanceConfig_BypassPreservesOriginalSite(t *testing.T) {
+	setupMaintenanceTestSettings(t, "")
+	settings.NginxSettings.MaintenanceBypassIP = "203.0.113.10"
+
+	p := parser.NewStringParser(`server {
+    listen 80;
+    server_name example.com;
+    root /srv/example;
+    location /api {
+        proxy_pass http://backend;
+    }
+}`, parser.WithSkipValidDirectivesErr())
+	conf, err := p.Parse()
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	content := createMaintenanceConfig(conf, "", "example.com")
+	for _, expected := range []string{
+		"203.0.113.10 1;",
+		"root /srv/example;",
+		"location /api",
+		"proxy_pass http://backend;",
+		"return 418;",
+		"rewrite ^ /pages/maintenance break;",
+	} {
+		if !strings.Contains(content, expected) {
+			t.Fatalf("maintenance config missing %q:\n%s", expected, content)
+		}
+	}
+}
+
+func TestCreateMaintenanceConfig_BypassPreservesServerLuaBlock(t *testing.T) {
+	setupMaintenanceTestSettings(t, "")
+	settings.NginxSettings.MaintenanceBypassIP = "203.0.113.10"
+
+	p := parser.NewStringParser(`server {
+    listen 443 ssl;
+    server_name example.com;
+    ssl_certificate_by_lua_block {
+        auto_ssl:ssl_certificate()
+    }
+}`, parser.WithSkipValidDirectivesErr())
+	conf, err := p.Parse()
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	content := createMaintenanceConfig(conf, "", "example.com")
+	if !strings.Contains(content, "203.0.113.10 1;") || !strings.Contains(content, "auto_ssl:ssl_certificate()") {
+		t.Fatalf("maintenance config = %q, want the bypass site to keep its Lua block", content)
+	}
+}
+
+func TestCreateMaintenanceConfig_InvalidBypassUsesRegularMaintenance(t *testing.T) {
+	setupMaintenanceTestSettings(t, "")
+	settings.NginxSettings.MaintenanceBypassIP = "203.0.113.10; return 200"
+
+	p := parser.NewStringParser(`server {
+    listen 80;
+    server_name example.com;
+    root /srv/example;
+}`, parser.WithSkipValidDirectivesErr())
+	conf, err := p.Parse()
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	content := createMaintenanceConfig(conf, "", "example.com")
+	if strings.Contains(content, "203.0.113.10") || strings.Contains(content, "root /srv/example") {
+		t.Fatalf("invalid bypass leaked into maintenance config:\n%s", content)
+	}
 }
 
 func TestCreateMaintenanceConfig_PreservesForwardedHost(t *testing.T) {
@@ -50,7 +134,7 @@ func TestCreateMaintenanceConfig_PreservesForwardedHost(t *testing.T) {
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, "")
+	content := createMaintenanceConfig(conf, "", "")
 
 	if !strings.Contains(content, "proxy_set_header X-Forwarded-Host $http_host;") {
 		t.Fatalf("maintenance config = %q, want forwarded host header preservation", content)
@@ -62,6 +146,176 @@ func TestCreateMaintenanceConfig_PreservesForwardedHost(t *testing.T) {
 
 	if !strings.Contains(content, "proxy_pass http://127.0.0.1:9000;") {
 		t.Fatalf("maintenance config = %q, want proxy to nginx-ui backend", content)
+	}
+}
+
+func TestCreateMaintenanceConfig_UsesConfiguredMaintenanceHost(t *testing.T) {
+	setupMaintenanceTestSettings(t, "")
+	settings.NginxSettings.MaintenanceHost = "https://maintenance.internal:9443"
+
+	p := parser.NewStringParser(`server {
+    listen 443 ssl;
+    server_name example.com;
+}`, parser.WithSkipValidDirectivesErr())
+	conf, err := p.Parse()
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	content := createMaintenanceConfig(conf, "", "example.com")
+	if !strings.Contains(content, "proxy_pass https://maintenance.internal:9443;") {
+		t.Fatalf("maintenance config = %q, want configured maintenance host", content)
+	}
+	if !strings.Contains(content, "proxy_pass http://127.0.0.1:9000;") {
+		t.Fatalf("maintenance config = %q, want metadata endpoint to stay on the local listener", content)
+	}
+}
+
+// TestDisableMaintenanceRestoresMaintenanceConfigWhenReloadFails guards against
+// leaving a site with neither the normal nor the maintenance config enabled:
+// when Nginx accepts the new config on `-t` but fails to reload it, the site
+// must fall back to the maintenance config that was actually still loaded.
+func TestDisableMaintenanceRestoresMaintenanceConfigWhenReloadFails(t *testing.T) {
+	confDir, _ := setupSiteMutationTest(t)
+	availablePath := filepath.Join(confDir, "sites-available", "example.com")
+	if err := os.WriteFile(availablePath, []byte("server {\n    listen 80;\n}\n"), 0o644); err != nil {
+		t.Fatalf("failed to write available config: %v", err)
+	}
+
+	if err := EnableMaintenance(context.Background(), "example.com"); err != nil {
+		t.Fatalf("EnableMaintenance() error = %v", err)
+	}
+
+	maintenancePath, err := ResolveEnabledMaintenancePath("example.com")
+	if err != nil {
+		t.Fatalf("ResolveEnabledMaintenancePath() error = %v", err)
+	}
+	maintenanceContentBefore, err := os.ReadFile(maintenancePath)
+	if err != nil {
+		t.Fatalf("failed to read maintenance config: %v", err)
+	}
+
+	enabledPath, err := resolveEnabledSymlinkPath("example.com")
+	if err != nil {
+		t.Fatalf("resolveEnabledSymlinkPath() error = %v", err)
+	}
+
+	reloadMarker := filepath.Join(t.TempDir(), "reload-attempted")
+	settings.NginxSettings.ReloadCmd = fmt.Sprintf(
+		"if [ ! -e %q ]; then touch %q; exit 1; fi", reloadMarker, reloadMarker)
+
+	if err := DisableMaintenance(context.Background(), "example.com"); err == nil {
+		t.Fatalf("DisableMaintenance() error = nil, want reload failure")
+	}
+
+	if _, statErr := os.Lstat(enabledPath); !os.IsNotExist(statErr) {
+		t.Fatalf("enabled symlink stat error = %v, want the normal symlink rolled back", statErr)
+	}
+
+	maintenanceContentAfter, readErr := os.ReadFile(maintenancePath)
+	if readErr != nil {
+		t.Fatalf("failed to read maintenance config after rollback: %v", readErr)
+	}
+	if string(maintenanceContentAfter) != string(maintenanceContentBefore) {
+		t.Fatalf("maintenance config after rollback = %q, want %q", maintenanceContentAfter, maintenanceContentBefore)
+	}
+}
+
+func TestCreateMaintenanceConfig_ForwardsSiteName(t *testing.T) {
+	setupMaintenanceTestSettings(t, "")
+
+	p := parser.NewStringParser(`server {
+    listen 80;
+    server_name example.com;
+}`, parser.WithSkipValidDirectivesErr())
+
+	conf, err := p.Parse()
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	content := createMaintenanceConfig(conf, "", `example.com"conf`)
+
+	if !strings.Contains(content, `proxy_set_header X-Maintenance-Site "example.com\"conf";`) {
+		t.Fatalf("maintenance config = %q, want escaped site name header", content)
+	}
+}
+
+func TestCreateMaintenanceConfig_KeepsHTTPLevelDirectives(t *testing.T) {
+	setupMaintenanceTestSettings(t, "")
+
+	p := parser.NewStringParser(`upstream wordpress_backend {
+    zone wordpress_backend 64k;
+    server wordpress-app:9000;
+}
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    '' close;
+}
+limit_req_zone $binary_remote_addr zone=one:10m rate=1r/s;
+server {
+    listen 80;
+    server_name shop.example.com;
+    location ~ \.php$ {
+        fastcgi_pass wordpress_backend;
+    }
+}`, parser.WithSkipValidDirectivesErr())
+
+	conf, err := p.Parse()
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	content := createMaintenanceConfig(conf, "", "shop.example.com")
+
+	for _, want := range []string{
+		"upstream wordpress_backend {",
+		"server wordpress-app:9000;",
+		"map $http_upgrade $connection_upgrade {",
+		"limit_req_zone $binary_remote_addr zone=one:10m rate=1r/s;",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("maintenance config = %q, want %q", content, want)
+		}
+	}
+	if strings.Contains(content, "fastcgi_pass") {
+		t.Fatalf("maintenance config = %q, want the site's locations dropped", content)
+	}
+}
+
+func TestCreateMaintenanceConfig_WithMetadataHeadersAndEndpoint(t *testing.T) {
+	setupMaintenanceTestSettings(t, "")
+
+	p := parser.NewStringParser(`server {
+    listen 80;
+    server_name example.com;
+}`, parser.WithSkipValidDirectivesErr())
+
+	conf, err := p.Parse()
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	content := createMaintenanceConfigWithPayload(conf, "", "example.com", MaintenancePayload{
+		StartTime:           "2026-09-09 10:00:00",
+		EndTime:             "2026-09-09 12:00:00",
+		Contact:             "ops@example.com",
+		AdditionInformation: "planned db migration",
+	})
+
+	expected := []string{
+		`proxy_set_header X-Maintenance-Site "example.com";`,
+		`proxy_set_header X-Maintenance-Start-Time "2026-09-09 10:00:00";`,
+		`proxy_set_header X-Maintenance-End-Time "2026-09-09 12:00:00";`,
+		`proxy_set_header X-Maintenance-Contact "ops@example.com";`,
+		`proxy_set_header X-Maintenance-Additional-Information "planned db migration";`,
+		`location = /pages/maintenance/meta {`,
+	}
+
+	for _, fragment := range expected {
+		if !strings.Contains(content, fragment) {
+			t.Fatalf("maintenance config = %q, want %q", content, fragment)
+		}
 	}
 }
 
@@ -101,7 +355,7 @@ location /unexpected {
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 
 	expectedDirectives := []string{
 		"ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;",
@@ -168,7 +422,7 @@ ssl_session_timeout 10m;
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 
 	for _, expected := range []string{
 		"ssl_session_cache shared:SSL:10m;",
@@ -213,7 +467,7 @@ func TestCreateMaintenanceConfig_ExpandsNestedRelativeWildcardIncludes(t *testin
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 	if !strings.Contains(content, "ssl_protocols TLSv1.2 TLSv1.3;") {
 		t.Fatalf("maintenance config = %q, want TLS directive from nested relative wildcard include", content)
 	}
@@ -255,7 +509,7 @@ ssl_protocols TLSv1.3;
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 	for _, unexpected := range []string{
 		"listen 8443 ssl;",
 		"server_name internal.example.com;",
@@ -292,7 +546,7 @@ func TestCreateMaintenanceConfig_PreservesTLSBlockDirectives(t *testing.T) {
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 	if !strings.Contains(content, "ssl_certificate_by_lua_block") || !strings.Contains(content, "auto_ssl:ssl_certificate()") {
 		t.Fatalf("maintenance config = %q, want TLS block directive preserved", content)
 	}
@@ -324,7 +578,7 @@ func TestCreateMaintenanceConfig_PreservesLuaBlockWithSemicolonsAndBraces(t *tes
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 
 	// Token-level invariants. The gonginx dumper may normalize whitespace inside
 	// the lua block, so assert on tokens that must survive verbatim instead of
@@ -371,7 +625,7 @@ func TestCreateMaintenanceConfig_PreservesQuotedTLSDirectiveParams(t *testing.T)
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 	for _, expected := range []string{
 		`ssl_certificate "/etc/nginx/certs/example cert.pem";`,
 		`ssl_certificate_key "/etc/nginx/certs/example key.pem";`,
@@ -418,7 +672,7 @@ func TestCreateMaintenanceConfig_ExpandsWildcardTLSIncludesInSortedOrder(t *test
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 
 	protocolsIndex := strings.Index(content, "ssl_protocols TLSv1.2 TLSv1.3;")
 	ciphersIndex := strings.Index(content, "ssl_ciphers HIGH:!aNULL:!MD5;")
@@ -459,7 +713,7 @@ func TestCreateMaintenanceConfig_SkipsWildcardIncludesOutsideNginxConfigDir(t *t
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 	if strings.Contains(content, "ssl_ciphers HIGH;") {
 		t.Fatalf("maintenance config = %q, want to skip wildcard outside nginx config dir", content)
 	}
@@ -499,7 +753,7 @@ func TestCreateMaintenanceConfig_LimitsWildcardIncludeMatches(t *testing.T) {
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 	if !strings.Contains(content, "ssl_conf_command Options31 Value31;") {
 		t.Fatalf("maintenance config = %q, want last allowed wildcard match", content)
 	}
@@ -549,7 +803,7 @@ func TestCreateMaintenanceConfig_LimitsWildcardIncludeMatchesAfterFiltering(t *t
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 	if !strings.Contains(content, "ssl_protocols TLSv1.2 TLSv1.3;") {
 		t.Fatalf("maintenance config = %q, want legal wildcard match after filtering invalid matches", content)
 	}
@@ -593,7 +847,7 @@ func TestCreateMaintenanceConfig_RejectsWildcardSymlinkEscape(t *testing.T) {
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 	if strings.Contains(content, "ssl_ciphers EVIL;") {
 		t.Fatalf("maintenance config = %q, want to reject wildcard symlink escape", content)
 	}
@@ -808,7 +1062,7 @@ func TestCreateMaintenanceConfig_EnforcesIncludeDepthLimit(t *testing.T) {
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 
 	// Levels 1..maintenanceMaxIncludeDepth must be present.
 	for i := 1; i <= maintenanceMaxIncludeDepth; i++ {
@@ -858,7 +1112,7 @@ func TestCreateMaintenanceConfig_AcceptsAbsoluteIncludeInsideConfigDir(t *testin
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 
 	if !strings.Contains(content, "ssl_protocols TLSv1.3;") {
 		t.Fatalf("maintenance config = %q, want directive from absolute include under config dir", content)
@@ -904,7 +1158,7 @@ server {
 		t.Fatalf("Parse() error = %v", err)
 	}
 
-	content := createMaintenanceConfig(conf, sitesAvailableDir)
+	content := createMaintenanceConfig(conf, sitesAvailableDir, "")
 
 	// The shared include must appear in both generated server blocks, proving
 	// the visited cache does not leak across server-block expansions.
@@ -913,5 +1167,133 @@ server {
 	}
 	if !strings.Contains(content, "server_name a.example.com;") || !strings.Contains(content, "server_name b.example.com;") {
 		t.Fatalf("maintenance config = %q, want both server_name directives preserved", content)
+	}
+}
+
+func TestCreateMaintenanceConfigUnixSocket(t *testing.T) {
+	for _, bypassIP := range []string{"", "203.0.113.10"} {
+		t.Run("bypass="+bypassIP, func(t *testing.T) {
+			setupMaintenanceTestSettings(t, "")
+			settings.NginxSettings.MaintenanceBypassIP = bypassIP
+			settings.ListenerSettings.UnixSocket = "/run/nginx-ui/nginx-ui.sock"
+			p := parser.NewStringParser(`server { listen 80; server_name example.com; }`, parser.WithSkipValidDirectivesErr())
+			conf, err := p.Parse()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, https := range []bool{false, true} {
+				cSettings.ServerSettings.EnableHTTPS = https
+				scheme := "http"
+				if https {
+					scheme = "https"
+				}
+				content := createMaintenanceConfig(conf, "", "example.com")
+				// Both the page and the metadata endpoint reach the local
+				// Unix listener, written unquoted because the path charset
+				// is restricted by settings.Listener.Address.
+				want := "proxy_pass " + scheme + "://unix:/run/nginx-ui/nginx-ui.sock:;"
+				if strings.Count(content, want) != 2 || strings.Contains(content, "127.0.0.1:9000") || strings.Contains(content, `"`+scheme+"://unix") {
+					t.Fatalf("maintenance config = %q, want %q twice and no TCP backend", content, want)
+				}
+				if !strings.Contains(content, "proxy_pass http://127.0.0.1:9180;") {
+					t.Fatal("ACME challenge listener changed")
+				}
+			}
+		})
+	}
+}
+
+// A custom MaintenanceHost only replaces the page upstream. The metadata
+// endpoint is served by this Nginx UI instance and must keep targeting the
+// local listener, otherwise the page loses its site specific information.
+func TestCreateMaintenanceConfigUnixSocketRespectsMaintenanceHost(t *testing.T) {
+	for _, bypassIP := range []string{"", "203.0.113.10"} {
+		t.Run("bypass="+bypassIP, func(t *testing.T) {
+			setupMaintenanceTestSettings(t, "")
+			settings.NginxSettings.MaintenanceBypassIP = bypassIP
+			settings.ListenerSettings.UnixSocket = "/run/nginx-ui/nginx-ui.sock"
+			settings.NginxSettings.MaintenanceHost = "https://maintenance.internal:9443"
+			p := parser.NewStringParser(`server { listen 80; server_name example.com; }`, parser.WithSkipValidDirectivesErr())
+			conf, err := p.Parse()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			content := createMaintenanceConfig(conf, "", "example.com")
+			if strings.Count(content, "proxy_pass https://maintenance.internal:9443;") != 1 {
+				t.Fatalf("maintenance config = %q, want configured maintenance host for the page only", content)
+			}
+			if strings.Count(content, "proxy_pass http://unix:/run/nginx-ui/nginx-ui.sock:;") != 1 {
+				t.Fatalf("maintenance config = %q, want local Unix listener for the metadata endpoint", content)
+			}
+		})
+	}
+}
+
+func TestCreateMaintenanceConfigUnixSocketRejectsInvalidMaintenanceHost(t *testing.T) {
+	for _, bypassIP := range []string{"", "203.0.113.10"} {
+		t.Run("bypass="+bypassIP, func(t *testing.T) {
+			setupMaintenanceTestSettings(t, "")
+			settings.NginxSettings.MaintenanceBypassIP = bypassIP
+			settings.ListenerSettings.UnixSocket = "/run/nginx-ui/nginx-ui.sock"
+			settings.NginxSettings.MaintenanceHost = "http://host; return 200"
+			p := parser.NewStringParser(`server { listen 80; server_name example.com; }`, parser.WithSkipValidDirectivesErr())
+			conf, err := p.Parse()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			content := createMaintenanceConfig(conf, "", "example.com")
+			want := "proxy_pass http://unix:/run/nginx-ui/nginx-ui.sock:;"
+			if strings.Count(content, want) != 2 || strings.Contains(content, "return 200") {
+				t.Fatalf("maintenance config = %q, want safe local Unix fallback %q", content, want)
+			}
+		})
+	}
+}
+
+func TestCreateMaintenanceConfig_KeepsAccessListInclude(t *testing.T) {
+	setupMaintenanceTestSettings(t, "")
+
+	p := parser.NewStringParser(`server {
+    listen 80;
+    server_name nas.example.com;
+    include nginx-ui/access/lan.conf;
+    root /srv/nas;
+}`, parser.WithSkipValidDirectivesErr())
+	conf, err := p.Parse()
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	content := createMaintenanceConfig(conf, "", "nas.example.com")
+	if !strings.Contains(content, "include nginx-ui/access/lan.conf;") {
+		t.Fatalf("maintenance config dropped the access list include:\n%s", content)
+	}
+	acme := content[strings.Index(content, "acme-challenge"):]
+	acme = acme[:strings.Index(acme, "}")]
+	if !strings.Contains(acme, "allow all;") {
+		t.Fatalf("ACME challenge location is not kept reachable:\n%s", content)
+	}
+	if strings.Contains(content, "root /srv/nas;") {
+		t.Fatalf("maintenance config kept a regular directive:\n%s", content)
+	}
+}
+
+func TestCreateMaintenanceConfig_PublicSiteHasNoAccessException(t *testing.T) {
+	setupMaintenanceTestSettings(t, "")
+
+	p := parser.NewStringParser(`server {
+    listen 80;
+    server_name blog.example.com;
+}`, parser.WithSkipValidDirectivesErr())
+	conf, err := p.Parse()
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+
+	content := createMaintenanceConfig(conf, "", "blog.example.com")
+	if strings.Contains(content, "allow all;") {
+		t.Fatalf("public site got an access exception:\n%s", content)
 	}
 }

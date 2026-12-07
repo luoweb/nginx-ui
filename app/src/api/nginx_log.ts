@@ -23,6 +23,22 @@ export interface NginxLogData {
   partial_offset?: number
 }
 
+export interface LogListResponse {
+  data: NginxLogData[]
+  summary?: {
+    total_files?: number
+    indexed_files?: number
+    indexing_files?: number
+    document_count?: number
+  }
+}
+
+export interface DefaultLogDir {
+  access_log_dir: string
+  access_log_path?: string
+  error_log_path?: string
+}
+
 export interface AnalyticsRequest {
   path: string
   start_time?: number
@@ -37,6 +53,11 @@ export interface AccessLogEntry {
   region_code: string
   province: string
   city: string
+  c1?: string
+  c2?: string
+  c3?: string
+  c4?: string
+  ip_location_label?: string
   path: string
   protocol: string
   status: number
@@ -51,6 +72,31 @@ export interface AccessLogEntry {
   request_time?: number
   upstream_time?: number
   raw: string
+}
+
+// nginx error log severities, from least to most severe
+export type ErrorLogLevel = 'debug' | 'info' | 'notice' | 'warn' | 'error' | 'crit' | 'alert' | 'emerg'
+
+// An entry of an error log search. The request parts are only present when
+// nginx logged the line while handling a request.
+export interface ErrorLogEntry {
+  timestamp: number
+  level: ErrorLogLevel | string
+  ip?: string
+  method?: string
+  path?: string
+  referer?: string
+  raw: string
+  message?: string
+  pid?: number
+  connection?: number
+  server?: string
+  upstream?: string
+  host?: string
+  request?: string
+  file_path?: string
+  main_log_path?: string
+  ip_location_label?: string
 }
 
 export interface LogStats {
@@ -141,6 +187,8 @@ export interface AdvancedSearchRequest {
   browser?: string
   os?: string
   device?: string
+  // Error log severities, comma separated
+  level?: string
   limit?: number
   offset?: number
   sort_by?: string
@@ -154,14 +202,22 @@ export interface SummaryStats {
   total_traffic: number // Total bytes sent
   unique_pages: number // Unique pages visited
   avg_traffic_per_pv: number // Average traffic per page view
+  traffic_approximate: boolean // Traffic was extrapolated because the match set exceeded the scan budget
 }
 
-export interface AdvancedSearchResponse {
-  entries: AccessLogEntry[]
+// A part of the search box that looked like a filter but was searched as text
+export interface QuerySyntaxWarning {
+  token: string
+  reason: 'unknown_field' | 'invalid_value' | 'unterminated_quote'
+}
+
+export interface AdvancedSearchResponse<T = AccessLogEntry> {
+  entries: T[]
   total: number
   took: number
   query: string
   summary: SummaryStats
+  query_warnings?: QuerySyntaxWarning[]
 }
 
 export interface PreflightResponse {
@@ -204,6 +260,7 @@ export interface DashboardRequest {
   log_path?: string
   start_date?: string // Format: YYYY-MM-DD
   end_date?: string // Format: YYYY-MM-DD
+  timezone?: string // IANA time zone the dates are local to; UTC when omitted
 }
 
 export interface HourlyStats {
@@ -247,10 +304,13 @@ export interface DeviceStats {
 export interface DashboardSummary {
   total_uv: number
   total_pv: number
+  total_traffic: number // Total bytes sent over the queried range
   avg_daily_uv: number
   avg_daily_pv: number
   peak_hour: number
   peak_hour_traffic: number
+  avg_qps: number // Requests per second across the queried range
+  peak_qps: number // Busiest minute of the range, expressed per second
 }
 
 export interface DashboardAnalytics {
@@ -296,6 +356,10 @@ export interface ChinaMapData {
   cities?: CityData[]
 }
 
+export interface ChinaCityMapRequest extends AnalyticsRequest {
+  province: string
+}
+
 export interface GeoStats {
   region_code: string
   country: string
@@ -306,6 +370,10 @@ export interface GeoStats {
 }
 
 const nginx_log = extendCurdApi(useCurdApi('/nginx_logs'), {
+  list(params?: Pick<NginxLogData, 'type' | 'name' | 'path'>): Promise<LogListResponse> {
+    return http.get('/nginx_logs', { params })
+  },
+
   page(page = 0, data: NginxLogData | undefined = undefined) {
     return http.post(`/nginx_log/page?page=${page}`, data)
   },
@@ -318,8 +386,15 @@ const nginx_log = extendCurdApi(useCurdApi('/nginx_logs'), {
     return http.post('/nginx_log/search', data)
   },
 
+  // The same search for an error log, whose entries have their own shape
+  searchErrorLog(data: AdvancedSearchRequest): Promise<AdvancedSearchResponse<ErrorLogEntry>> {
+    return http.post('/nginx_log/search', data)
+  },
+
   getPreflight(logPath?: string): Promise<PreflightResponse> {
-    const params = logPath ? { log_path: logPath } : {}
+    const params = logPath
+      ? { log_path: logPath }
+      : {}
     return http.get('/nginx_log/preflight', { params })
   },
 
@@ -346,6 +421,10 @@ const nginx_log = extendCurdApi(useCurdApi('/nginx_logs'), {
     return http.post('/nginx_log/geo/china', data)
   },
 
+  getChinaCityMapData(data: ChinaCityMapRequest): Promise<{ data: CityData[], top_data?: CityData[], custom_mmdb_mode?: boolean }> {
+    return http.post('/nginx_log/geo/china/city', data)
+  },
+
   getGeoStats(data: AnalyticsRequest): Promise<{ stats: GeoStats[] }> {
     return http.post('/nginx_log/geo/stats', data)
   },
@@ -361,6 +440,13 @@ const nginx_log = extendCurdApi(useCurdApi('/nginx_logs'), {
 
   getAdvancedIndexingStatus(): Promise<{ enabled: boolean }> {
     return http.get('/nginx_log/settings/advanced_indexing/status')
+  },
+
+  // Directory nginx writes its default access log to, used to propose a
+  // per-site access_log path that is already inside the log whitelist, and
+  // the default log files a site without its own log directive falls back to
+  getDefaultLogDir(): Promise<DefaultLogDir> {
+    return http.get('/nginx_log/default_log_dir')
   },
 })
 

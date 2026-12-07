@@ -21,7 +21,9 @@ function emptyForm(): SelfSignedCertPayload {
   const defaultDomains = props.defaultDomains ?? []
   return {
     name: '',
-    domains: defaultDomains.length ? [...defaultDomains] : [''],
+    domains: defaultDomains.length
+      ? [...defaultDomains]
+      : [''],
     ip_addresses: [''],
     key_type: PrivateKeyTypeEnum.P256,
     validity_days: 365,
@@ -81,7 +83,7 @@ async function submit() {
     :confirm-loading="loading"
     :ok-text="$gettext('Generate')"
     :width="600"
-    destroy-on-close
+    destroy-on-hidden
     @ok="submit"
   >
     <SelfSignedCertFields v-model="form" />

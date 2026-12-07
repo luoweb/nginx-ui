@@ -13,6 +13,7 @@ This option selects a preset for OpenAI-compatible providers.
 
 - `openai`: Use the default OpenAI endpoint.
 - `atlas_cloud`: Use the Atlas Cloud endpoint `https://api.atlascloud.ai/v1`.
+- `minimax`: Use the MiniMax global OpenAI-compatible endpoint `https://api.minimax.io/v1`.
 - `custom`: Keep using the custom `BaseUrl` value.
 
 ## BaseUrl
@@ -24,6 +25,23 @@ This option is used to set the base URL of the API. Leave it blank if you do not
 For Atlas Cloud, use `https://api.atlascloud.ai/v1`. Atlas Cloud is OpenAI-compatible, so the existing chat and code
 completion features work without additional backend changes. You can find the Atlas Cloud model guide at
 <https://www.atlascloud.ai/docs/models/get-start>.
+
+For MiniMax, the OpenAI-compatible endpoints are `https://api.minimax.io/v1` for global service and
+`https://api.minimaxi.com/v1` for China service. MiniMax also provides Anthropic-compatible endpoints at
+`https://api.minimax.io/anthropic` and `https://api.minimaxi.com/anthropic`; use those with an Anthropic-compatible
+client. This setting requires an OpenAI-compatible endpoint. The MiniMax presets are `MiniMax-M3.1-Flash`,
+`MiniMax-M3`, and `MiniMax-M4`, each with a 1M-token context window and text, image, and video input support at the API level.
+The Flash thinking preset offers low, medium, and high effort without an off option: this model always thinks.
+Leaving the effort unset uses the API default (`max`); `xhigh` and `max` can also be supplied through custom request fields.
+The M3 thinking preset supports off and adaptive thinking; it does not use effort levels.
+M3 prices depend on input length and service tier, while Flash has a single price and does not support `service_tier`.
+
+M4 supports up to 262,144 output tokens and always uses adaptive thinking. In the assistant, choose
+Low, Medium, High, Extra high, or Maximum to set `reasoning_effort`. Default leaves the field unset and
+uses the model's `max` effort. The NGINX UI chat composer accepts text.
+
+See the MiniMax API docs at <https://platform.minimax.io/docs> and <https://platform.minimaxi.com/docs>,
+and current prices at <https://platform.minimax.io/docs/pricing/overview.md>.
 
 ## Token
 

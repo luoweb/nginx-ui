@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import type { OSStatItem } from '../types'
 import type { DashboardAnalytics } from '@/api/nginx_log'
-import { Card, Table } from 'ant-design-vue'
+import { Card, Table } from 'antdv-next'
+import { statLabel } from '../statLabel'
 
 defineProps<{
   dashboardData: DashboardAnalytics | null
@@ -13,6 +14,7 @@ const osColumns = [
     title: () => $gettext('Operating System'),
     dataIndex: 'os',
     key: 'os',
+    render: (value: string) => statLabel(value),
   },
   {
     title: () => $gettext('Count'),
@@ -20,13 +22,13 @@ const osColumns = [
     key: 'count',
     sorter: (a: OSStatItem, b: OSStatItem) => a.count - b.count,
     width: 80,
-    customRender: ({ text }: { text: number }) => text.toLocaleString(),
+    render: (value: number) => value.toLocaleString(),
   },
   {
     title: () => $gettext('Percentage'),
     dataIndex: 'percent',
     key: 'percent',
-    customRender: ({ text }: { text: number }) => `${text.toFixed(2)}%`,
+    render: (value: number) => `${value.toFixed(2)}%`,
     width: 100,
   },
 ]

@@ -22,12 +22,25 @@ type NotificationCall struct {
 	Path    string
 }
 
+// notificationFuncs lists the notification package functions whose first two
+// arguments are the title and content. Keep it in sync with
+// internal/notification/notification.go, otherwise regeneration drops entries.
+var notificationFuncs = map[string]bool{
+	"Info":      true,
+	"Error":     true,
+	"Warning":   true,
+	"Success":   true,
+	"WarningTo": true,
+	"SuccessTo": true,
+	"Define":    true,
+}
+
 // Directories to exclude
 var excludeDirs = []string{
-	".devcontainer", ".github", ".idea", ".pnpm-store",
+	".devcontainer", ".github", ".idea", ".bun",
 	".vscode", "app", "query", "tmp", "cmd", ".git", ".go", ".claude",
 	".cunzhi-memory", ".cursor", ".github", ".idea",
-	".vscode", ".pnpm-store",
+	".vscode", ".bun",
 }
 
 // Main function
@@ -49,10 +62,15 @@ func main() {
 			return err
 		}
 
-		// Skip excluded directories
+		// Skip excluded directories. Only the part below the root counts:
+		// the repository itself may sit in one of them, such as a worktree
+		// under .claude/worktrees.
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		pathParts := strings.Split(rel, string(filepath.Separator))
 		for _, excludeDir := range excludeDirs {
-			// Check if the path contains the excluded directory
-			pathParts := strings.Split(filepath.Clean(path), string(filepath.Separator))
 			for _, part := range pathParts {
 				if part == excludeDir {
 					if info.IsDir() {
@@ -96,6 +114,10 @@ func findNotificationCalls(filePath string, calls *[]NotificationCall) {
 	isNotificationPackage := strings.Contains(filePath, "internal/notification") ||
 		strings.Contains(filePath, "notification/")
 
+	// Notification contents are sometimes built by a small helper in the same
+	// file, so collect the literals those helpers can return.
+	localStringFuncs := collectStringReturningFuncs(node)
+
 	// Traverse the AST to find function calls
 	ast.Inspect(node, func(n ast.Node) bool {
 		callExpr, ok := n.(*ast.CallExpr)
@@ -110,13 +132,13 @@ func findNotificationCalls(filePath string, calls *[]NotificationCall) {
 		if selExpr, ok := callExpr.Fun.(*ast.SelectorExpr); ok {
 			if xident, ok := selExpr.X.(*ast.Ident); ok && xident.Name == "notification" {
 				funcName = selExpr.Sel.Name
-				isTargetCall = funcName == "Info" || funcName == "Error" || funcName == "Warning" || funcName == "Success" || funcName == "Define"
+				isTargetCall = notificationFuncs[funcName]
 			}
 		} else if isNotificationPackage {
 			// Check if it's a direct function call within the notification package (Info, Error, etc.)
 			if ident, ok := callExpr.Fun.(*ast.Ident); ok {
 				funcName = ident.Name
-				isTargetCall = funcName == "Info" || funcName == "Error" || funcName == "Warning" || funcName == "Success" || funcName == "Define"
+				isTargetCall = notificationFuncs[funcName]
 			}
 		}
 
@@ -126,12 +148,12 @@ func findNotificationCalls(filePath string, calls *[]NotificationCall) {
 				titleArg := callExpr.Args[0]
 				contentArg := callExpr.Args[1]
 
-				// Get parameter values
 				title := getStringValue(titleArg)
-				content := getStringValue(contentArg)
 
-				// Ignore cases where content is a variable name or function call
-				if content != "" && !isVariableOrFunctionCall(content) {
+				// A content argument may be a literal or a helper call, and a
+				// helper can return one message per branch. Emit them all so
+				// every variant reaches the translation catalog.
+				for _, content := range resolveContents(contentArg, localStringFuncs) {
 					*calls = append(*calls, NotificationCall{
 						Type:    funcName,
 						Title:   title,
@@ -144,6 +166,63 @@ func findNotificationCalls(filePath string, calls *[]NotificationCall) {
 
 		return true
 	})
+}
+
+// resolveContents returns every translatable message a content argument can
+// produce: the literal itself, or the literals returned by a helper declared in
+// the same file.
+func resolveContents(expr ast.Expr, localStringFuncs map[string][]string) []string {
+	if content := getStringValue(expr); content != "" && !isVariableOrFunctionCall(content) {
+		return []string{content}
+	}
+
+	callExpr, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return nil
+	}
+
+	ident, ok := callExpr.Fun.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+
+	return localStringFuncs[ident.Name]
+}
+
+// collectStringReturningFuncs maps each top-level function in the file to the
+// string literals it returns, so helper-built notification contents stay visible
+// to the extractor.
+func collectStringReturningFuncs(node *ast.File) map[string][]string {
+	funcs := make(map[string][]string)
+
+	for _, decl := range node.Decls {
+		funcDecl, ok := decl.(*ast.FuncDecl)
+		if !ok || funcDecl.Recv != nil || funcDecl.Body == nil {
+			continue
+		}
+
+		var literals []string
+		ast.Inspect(funcDecl.Body, func(n ast.Node) bool {
+			returnStmt, ok := n.(*ast.ReturnStmt)
+			if !ok {
+				return true
+			}
+
+			for _, result := range returnStmt.Results {
+				if content := getStringValue(result); content != "" && !isVariableOrFunctionCall(content) {
+					literals = append(literals, content)
+				}
+			}
+
+			return true
+		})
+
+		if len(literals) > 0 {
+			funcs[funcDecl.Name.Name] = literals
+		}
+	}
+
+	return funcs
 }
 
 // Check if the string is a variable name or function call
@@ -249,7 +328,7 @@ func generateSingleTSFile(root string, calls []NotificationCall) {
 			// Write record with both title and content as functions
 			content.WriteString(fmt.Sprintf("  '%s': {\n", uniqueKey))
 			content.WriteString(fmt.Sprintf("    title: () => $gettext('%s'),\n", escapedTitle))
-			content.WriteString(fmt.Sprintf("    content: (args: any) => $gettext('%s', args, true),\n", escapedContent))
+			content.WriteString(fmt.Sprintf("    content: (args: any) => $gettext('%s', args),\n", escapedContent))
 			content.WriteString("  },\n")
 		}
 	}

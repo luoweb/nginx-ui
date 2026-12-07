@@ -64,3 +64,47 @@ func TestExternalMessageGetContentInterpolatesMissingTranslationKey(t *testing.T
 		t.Fatalf("GetContent() = %q, want %q", got, want)
 	}
 }
+
+func TestExternalMessageGetTemplateDataIncludesTypeAndGoToURL(t *testing.T) {
+	withTranslationDict(t, map[string]pofile.Dict{
+		"zh_CN": {
+			"Error": "Error CN",
+		},
+		"en": {},
+	})
+
+	msg := &ExternalMessage{
+		Notification: &model.Notification{
+			Type:    model.NotificationError,
+			Title:   "External Notification Test",
+			Content: "This is a test message",
+			URL:     "#/notifications",
+		},
+	}
+
+	data := msg.GetTemplateData("zh_CN")
+	if data.NotificationType != "error" {
+		t.Fatalf("NotificationType = %q, want error", data.NotificationType)
+	}
+	if data.NotificationTypeI18n != "Error" {
+		t.Fatalf("NotificationTypeI18n = %q, want Error", data.NotificationTypeI18n)
+	}
+	if data.NotificationTypeLabel != "Error CN" {
+		t.Fatalf("NotificationTypeLabel = %q, want Error CN", data.NotificationTypeLabel)
+	}
+	if data.GoToURL != "#/notifications" {
+		t.Fatalf("GoToURL = %q, want #/notifications", data.GoToURL)
+	}
+}
+
+func TestExternalMessageMatchesLevel(t *testing.T) {
+	for _, record := range []*model.ExternalNotify{{}, {Levels: []string{"warning", "error"}}, {Levels: []string{}}} {
+		for _, level := range []model.NotificationType{model.NotificationInfo, model.NotificationSuccess, model.NotificationWarning, model.NotificationError} {
+			msg := ExternalMessage{Notification: &model.Notification{Type: level}}
+			want := record.Levels == nil || len(record.Levels) > 0 && (level == model.NotificationWarning || level == model.NotificationError)
+			if got := msg.matchesLevel(record); got != want {
+				t.Errorf("levels %#v, message %s: got %v, want %v", record.Levels, msg.GetType(), got, want)
+			}
+		}
+	}
+}

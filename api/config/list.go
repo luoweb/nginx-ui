@@ -8,6 +8,7 @@ import (
 
 	"github.com/0xJacky/Nginx-UI/internal/config"
 	"github.com/0xJacky/Nginx-UI/internal/helper"
+	"github.com/0xJacky/Nginx-UI/internal/nginx"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/gin-gonic/gin"
 	"github.com/spf13/cast"
@@ -16,9 +17,15 @@ import (
 
 // FileEntity represents a generic configuration file entity
 type FileEntity struct {
+	id          uint64
 	path        string
 	namespaceID uint64
 	namespace   *model.Namespace
+}
+
+// GetID implements Entity interface
+func (c *FileEntity) GetID() uint64 {
+	return c.id
 }
 
 // GetPath implements Entity interface
@@ -43,10 +50,11 @@ func GetConfigs(c *gin.Context) {
 	namespaceId := cast.ToUint64(c.Query("namespace_id"))
 
 	// Get directory parameter
-	encodedDir := c.DefaultQuery("dir", "/")
-
-	// Handle cases where the path might be encoded multiple times
-	dir := helper.UnescapeURL(encodedDir)
+	dir, encoded := helper.DecodePathParam(c.DefaultQuery("dir", "/"))
+	if !encoded {
+		// Handle cases where the path might be encoded multiple times
+		dir = helper.UnescapeURL(dir)
+	}
 
 	// Ensure the directory path format is correct
 	dir = strings.TrimSpace(dir)
@@ -70,7 +78,7 @@ func GetConfigs(c *gin.Context) {
 	}
 
 	// Get config files from directory and create entities
-	configFiles, err := os.ReadDir(fullDir)
+	configFiles, err := nginx.ReadDir(fullDir)
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
@@ -119,8 +127,9 @@ func GetConfigs(c *gin.Context) {
 
 // createConfigBuilder creates a custom config builder for generic config files
 func createConfigBuilder(dir string) config.Builder {
-	return func(fileName string, fileInfo os.FileInfo, status config.Status, namespaceID uint64, namespace *model.Namespace) config.Config {
+	return func(fileName string, fileInfo os.FileInfo, status config.Status, index uint64, namespaceID uint64, namespace *model.Namespace) config.Config {
 		return config.Config{
+			Index:       index,
 			Name:        fileName,
 			ModifiedAt:  fileInfo.ModTime(),
 			Size:        fileInfo.Size(),

@@ -10,21 +10,30 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 
 	"github.com/0xJacky/Nginx-UI/internal/analytic"
 	"github.com/0xJacky/Nginx-UI/internal/cache"
 	"github.com/0xJacky/Nginx-UI/internal/cert"
+	certdeploy "github.com/0xJacky/Nginx-UI/internal/cert/deploy"
 	"github.com/0xJacky/Nginx-UI/internal/cluster"
 	"github.com/0xJacky/Nginx-UI/internal/cron"
+	"github.com/0xJacky/Nginx-UI/internal/demo"
 	"github.com/0xJacky/Nginx-UI/internal/docker"
 	"github.com/0xJacky/Nginx-UI/internal/event"
 	"github.com/0xJacky/Nginx-UI/internal/helper"
+	"github.com/0xJacky/Nginx-UI/internal/ingress"
 	"github.com/0xJacky/Nginx-UI/internal/mcp"
 	"github.com/0xJacky/Nginx-UI/internal/nginx_log"
+	"github.com/0xJacky/Nginx-UI/internal/nodeauth"
 	"github.com/0xJacky/Nginx-UI/internal/passkey"
+	"github.com/0xJacky/Nginx-UI/internal/plugin"
+	"github.com/0xJacky/Nginx-UI/internal/plugin/capability"
+	"github.com/0xJacky/Nginx-UI/internal/security/blocklist"
 	"github.com/0xJacky/Nginx-UI/internal/self_check"
 	"github.com/0xJacky/Nginx-UI/internal/sitecheck"
 	"github.com/0xJacky/Nginx-UI/internal/system"
+	"github.com/0xJacky/Nginx-UI/internal/upstream/discovery"
 	"github.com/0xJacky/Nginx-UI/internal/user"
 	"github.com/0xJacky/Nginx-UI/internal/validation"
 	"github.com/0xJacky/Nginx-UI/model"
@@ -51,10 +60,16 @@ func Boot(ctx context.Context) {
 	}
 
 	async := []func(){
+		// First: a demo node swaps in fabricated providers, and several
+		// consumers below build themselves behind a sync.Once. Installing after
+		// them would silently have no effect.
+		InitDemoOverrides,
 		InitJsExtensionType,
 		InitInstallSecret,
 		InitNodeSecret,
+		InitNodeInstanceID,
 		InitCryptoSecret,
+		analytic.Initialize,
 		validation.Init,
 		self_check.Init,
 		func() {
@@ -62,6 +77,7 @@ func Boot(ctx context.Context) {
 			cache.Init(ctx)
 		},
 		CheckAndCleanupOTA,
+		WarnOfficialDockerEnvMissing,
 	}
 
 	syncs := []func(ctx context.Context){
@@ -86,6 +102,13 @@ func InitAfterDatabase(ctx context.Context) {
 		registerPredefinedUser,
 		cluster.RegisterPredefinedNodes,
 		RegisterAcmeUser,
+		// Before sitecheck.Init, so the site prober sees the seeded rows.
+		demo.Seed,
+		sitecheck.Init,
+		// Before cert.InitRegister, so plugin provided DNS-01 providers are
+		// already registered when the certificate registry builds itself.
+		plugin.Init,
+		initPluginCapabilities,
 	}
 
 	for _, v := range syncs {
@@ -98,9 +121,9 @@ func InitAfterDatabase(ctx context.Context) {
 		analytic.RetrieveNodesStatus,
 		passkey.Init,
 		mcp.Init,
-		sitecheck.Init,
 		nginx_log.InitializeServices,
 		user.InitTokenCache,
+		ingress.Start,
 	}
 
 	for _, v := range asyncs {
@@ -117,6 +140,17 @@ func recovery() {
 	}
 }
 
+// RecoverWithLocalPanicLog writes a recovered panic to the local logger when
+// the SLS producer is unavailable, then re-panics so Cosy can handle it.
+func RecoverWithLocalPanicLog() {
+	if err := recover(); err != nil {
+		if !logger.HasSLSSupport() {
+			logger.Errorf("Application initialization panic before SLS was ready: %v\n%s", err, debug.Stack())
+		}
+		panic(err)
+	}
+}
+
 func InitDatabase(ctx context.Context) {
 	cModel.ResolvedModels()
 	// Skip install
@@ -127,6 +161,9 @@ func InitDatabase(ctx context.Context) {
 	db := cosy.InitDB(sqlite.Open(path.Dir(cSettings.ConfPath), settings.DatabaseSettings))
 	model.Use(db)
 	query.Init(db)
+	if err := nodeauth.MigrateLegacyNodeCredentials(db); err != nil {
+		logger.Fatal("Migrate legacy node credentials: ", err)
+	}
 
 	InitAfterDatabase(ctx)
 }
@@ -139,9 +176,41 @@ func InitNodeSecret() {
 			settings.NodeSettings.Secret = uuidStr
 		})
 		if err != nil {
+			stopIfUnstorable("node secret", err)
 			logger.Error("Error save settings", err)
 		}
-		logger.Info("Generated Secret: ", uuidStr)
+		logger.Info("Generated legacy node API secret")
+	}
+}
+
+// stopIfUnstorable stops the boot when a generated value cannot be saved
+// because app.ini itself stores a value it cannot write back. The value would
+// be generated anew on every start, silently invalidating what was made with
+// the previous one: sessions, service tokens, encrypted node credentials,
+// backup manifests and the instance identity. An environment override that
+// cannot be stored does not get here; app.ini keeps its stored value for it
+// and the generated value is saved.
+func stopIfUnstorable(what string, err error) {
+	if settings.IsUnstorableValue(err) {
+		logger.Fatalf("Cannot save the generated %s: %s", what, settings.UnstorableStoredValueMessage(err))
+	}
+}
+
+// InitDemoOverrides swaps real providers for fabricated ones when this node is
+// a public demo. It does nothing at all on a normal installation.
+func InitDemoOverrides() {
+	demo.Install()
+}
+
+func InitNodeInstanceID() {
+	if settings.NodeSettings.InstanceID != "" {
+		return
+	}
+	if err := settings.Update(func() {
+		settings.NodeSettings.InstanceID = uuid.NewString()
+	}); err != nil {
+		stopIfUnstorable("node instance ID", err)
+		logger.Fatal("Generate node instance ID: ", err)
 	}
 }
 
@@ -167,6 +236,7 @@ func InitCryptoSecret() {
 			settings.CryptoSettings.Secret = secret
 		})
 		if err != nil {
+			stopIfUnstorable("crypto secret", err)
 			logger.Error("Error save settings", err)
 		}
 		logger.Info("Secret Generated")
@@ -177,6 +247,16 @@ func InitJsExtensionType() {
 	// Hack: fix wrong Content Type of .js file on some OS platforms
 	// See https://github.com/golang/go/issues/32350
 	_ = mime.AddExtensionType(".js", "text/javascript; charset=utf-8")
+}
+
+// WarnOfficialDockerEnvMissing tells the operator that the container lost the
+// environment of the official image. Nginx UI still detects the image, but the
+// same platform setting may drop other variables the image relies on.
+func WarnOfficialDockerEnvMissing() {
+	if helper.OfficialDockerEnvMissing() {
+		logger.Warn("NGINX_UI_OFFICIAL_DOCKER is not set although this is the official Nginx UI image; " +
+			"the container platform (for example an ECS/Fargate task definition) may be overriding the image environment")
+	}
 }
 
 // CheckAndCleanupOTA Check and cleanup OTA update temporary containers
@@ -210,4 +290,26 @@ func CheckAndCleanupOTA() {
 	if err != nil {
 		logger.Error("Failed to cleanup OTA containers:", err)
 	}
+}
+
+// initPluginCapabilities connects the plugin manager to the core registries
+// that accept plugin provided implementations and to the access log feed,
+// starts pushing issued certificates to their deploy targets and starts
+// refreshing the generated blocklists and upstreams.
+func initPluginCapabilities(ctx context.Context) {
+	manager := plugin.GetManager()
+	capability.RegisterDNS01(manager)
+	capability.RegisterNotify(manager)
+	capability.RegisterProbe(manager)
+	capability.RegisterMCP(manager)
+	capability.RegisterStorage(manager)
+	capability.RegisterDeploy(manager)
+	capability.RegisterBlocklist(manager)
+	capability.RegisterDiscovery(manager)
+	capability.RegisterContent(manager)
+	capability.RegisterLogSink(manager)
+	capability.RegisterLogFiles(manager)
+	certdeploy.Start(ctx)
+	blocklist.Start(ctx)
+	discovery.Start(ctx)
 }

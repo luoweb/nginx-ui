@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import type { Passkey } from '@/api/passkey'
-import { DeleteOutlined, EditOutlined, KeyOutlined } from '@ant-design/icons-vue'
+import { DeleteOutlined, EditOutlined, KeyOutlined } from '@antdv-next/icons'
 import dayjs from 'dayjs'
 import relativeTime from 'dayjs/plugin/relativeTime'
 import passkey from '@/api/passkey'
+import { List, ListItem, ListItemMeta } from '@/components/List'
 import ReactiveFromNow from '@/components/ReactiveFromNow'
 import { formatDateTime } from '@/lib/helper'
 import { useUserStore } from '@/pinia'
@@ -23,6 +24,7 @@ function getList() {
   getListLoading.value = true
   passkey.getList().then(r => {
     data.value = r
+    void user.refreshTwoFAStatus()
   }).finally(() => {
     getListLoading.value = false
   })
@@ -33,6 +35,7 @@ onMounted(() => {
 })
 
 const modifyIdx = ref(-1)
+const cannotRemoveLast = computed(() => user.twoFAStatus.required && !user.twoFAStatus.otp_status && data.value.length <= 1)
 function update(id: number, record: Passkey) {
   passkey.update(id, record).then(() => {
     getList()
@@ -44,6 +47,7 @@ function update(id: number, record: Passkey) {
 function remove(item: Passkey) {
   passkey.remove(item.id).then(() => {
     getList()
+    void user.refreshTwoFAStatus()
     message.success($gettext('Remove successfully'))
 
     // if current passkey is removed, clear it from user store
@@ -65,7 +69,7 @@ function remove(item: Passkey) {
           + 'They can be used as a password replacement or as a 2FA method.') }}
       </p>
     </div>
-    <AList
+    <List
       class="mt-4"
       bordered
       :data-source="data"
@@ -79,8 +83,8 @@ function remove(item: Passkey) {
         </div>
       </template>
       <template #renderItem="{ item, index }">
-        <AListItem>
-          <AListItemMeta>
+        <ListItem>
+          <ListItemMeta>
             <template #title>
               <div class="flex gap-2">
                 <KeyOutlined />
@@ -96,8 +100,8 @@ function remove(item: Passkey) {
               {{ $gettext('Created at') }}: {{ formatDateTime(item.created_at) }} · {{
                 $gettext('Last used at') }}: <ReactiveFromNow :time="item.last_used_at" />
             </template>
-          </AListItemMeta>
-          <template #extra>
+          </ListItemMeta>
+          <template #actions>
             <div v-if="modifyIdx !== index">
               <AButton
                 type="link"
@@ -111,12 +115,14 @@ function remove(item: Passkey) {
               </AButton>
 
               <APopconfirm
+                :disabled="cannotRemoveLast"
                 :title="$gettext('Are you sure to delete this passkey immediately?')"
                 @confirm="() => remove(item)"
               >
                 <AButton
                   type="link"
                   danger
+                  :disabled="cannotRemoveLast"
                   size="small"
                 >
                   <DeleteOutlined />
@@ -143,9 +149,9 @@ function remove(item: Passkey) {
               </AButton>
             </div>
           </template>
-        </AListItem>
+        </ListItem>
       </template>
-    </AList>
+    </List>
   </div>
 </template>
 

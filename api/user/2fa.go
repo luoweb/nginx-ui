@@ -2,6 +2,7 @@ package user
 
 import (
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -13,28 +14,37 @@ import (
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/query"
 	"github.com/gin-gonic/gin"
-	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/google/uuid"
 	"github.com/uozi-tech/cosy"
 )
 
 type Status2FA struct {
-	Enabled                        bool `json:"enabled"`
-	OTPStatus                      bool `json:"otp_status"`
-	PasskeyStatus                  bool `json:"passkey_status"`
-	RecoveryCodesGenerated         bool `json:"recovery_codes_generated"`
-	RecoveryCodesViewed            bool `json:"recovery_codes_viewed"`
-	RecoveryCodesMigrationRequired bool `json:"recovery_codes_migration_required"`
+	Required                       bool   `json:"required"`
+	PolicySource                   string `json:"policy_source"`
+	Pending                        bool   `json:"pending"`
+	Enabled                        bool   `json:"enabled"`
+	OTPStatus                      bool   `json:"otp_status"`
+	PasskeyStatus                  bool   `json:"passkey_status"`
+	RecoveryCodesGenerated         bool   `json:"recovery_codes_generated"`
+	RecoveryCodesViewed            bool   `json:"recovery_codes_viewed"`
+	RecoveryCodesMigrationRequired bool   `json:"recovery_codes_migration_required"`
 }
 
-func get2FAStatus(c *gin.Context) (status Status2FA) {
+func get2FAStatus(c *gin.Context) (status Status2FA, err error) {
 	// when accessing the node from the main cluster, there is no user in the context
 	u, ok := c.Get("user")
 	if ok {
 		userPtr := u.(*model.User)
 		status.OTPStatus = userPtr.EnabledOTP()
-		status.PasskeyStatus = userPtr.EnabledPasskey() && passkey.Enabled()
+		status.PasskeyStatus, err = userPtr.EnabledPasskey()
+		if err != nil {
+			return status, err
+		}
+		status.PasskeyStatus = status.PasskeyStatus && passkey.Enabled()
 		status.Enabled = status.OTPStatus || status.PasskeyStatus
+		status.PolicySource = userPtr.MFAPolicy()
+		status.Required = status.PolicySource != "optional"
+		status.Pending = status.Required && !status.Enabled
 		status.RecoveryCodesGenerated = userPtr.RecoveryCodeGenerated()
 		status.RecoveryCodesViewed = userPtr.RecoveryCodeViewed()
 		status.RecoveryCodesMigrationRequired = userPtr.RecoveryCodesMigrationRequired()
@@ -43,11 +53,21 @@ func get2FAStatus(c *gin.Context) (status Status2FA) {
 }
 
 func Get2FAStatus(c *gin.Context) {
-	c.JSON(http.StatusOK, get2FAStatus(c))
+	status, err := get2FAStatus(c)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, status)
 }
 
 func SecureSessionStatus(c *gin.Context) {
-	status2FA := get2FAStatus(c)
+	status2FA, err := get2FAStatus(c)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
 	if !status2FA.Enabled {
 		c.JSON(http.StatusOK, gin.H{
 			"status": false,
@@ -82,7 +102,7 @@ func Start2FASecureSessionByOTP(c *gin.Context) {
 		return
 	}
 	u := api.CurrentUser(c)
-	if !u.EnabledOTP() {
+	if !u.EnabledOTP() && !(json.RecoveryCode != "" && u.RecoveryCodeGenerated()) {
 		cosy.ErrHandler(c, user.ErrUserNotEnabledOTPAs2FA)
 		return
 	}
@@ -92,16 +112,22 @@ func Start2FASecureSessionByOTP(c *gin.Context) {
 		return
 	}
 
-	verificationResult, err := user.VerifyOTP(u, json.OTP, json.RecoveryCode)
+	verificationResult, err := user.VerifyStepUpOTP(u, json.OTP, json.RecoveryCode)
+	if errors.Is(err, user.ErrTooManyAttempts) {
+		// Same status as the login ban, so clients can treat both alike.
+		c.JSON(http.StatusTooManyRequests, err)
+		return
+	}
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
 	}
 
-	sessionId := user.SetSecureSessionID(u.ID)
+	sessionId := user.SetSecureSessionID(u.ID, u.MFAVersion)
 
 	c.JSON(http.StatusOK, gin.H{
 		"session_id":                sessionId,
+		"session_ttl":               int(user.SecureSessionDuration().Seconds()),
 		"used_legacy_recovery_code": verificationResult.UsedLegacyRecoveryCode,
 	})
 }
@@ -119,7 +145,7 @@ func BeginStart2FASecureSessionByPasskey(c *gin.Context) {
 		return
 	}
 	passkeySessionID := uuid.NewString()
-	cache.Set(passkeySessionID, sessionData, passkeyTimeout)
+	cache.Set(buildPasskeySecureSessionKey(passkeySessionID), sessionData, passkeyTimeout)
 	c.JSON(http.StatusOK, gin.H{
 		"session_id": passkeySessionID,
 		"options":    options,
@@ -132,12 +158,11 @@ func FinishStart2FASecureSessionByPasskey(c *gin.Context) {
 		return
 	}
 	passkeySessionID := c.GetHeader("X-Passkey-Session-ID")
-	sessionDataBytes, ok := cache.Get(passkeySessionID)
+	sessionData, ok := takeWebAuthnSession(passkeySessionID, buildPasskeySecureSessionKey)
 	if !ok {
 		cosy.ErrHandler(c, user.ErrSessionNotFound)
 		return
 	}
-	sessionData := sessionDataBytes.(*webauthn.SessionData)
 	webauthnInstance := passkey.GetInstance()
 	u := api.CurrentUser(c)
 	credential, err := webauthnInstance.FinishLogin(u, *sessionData, c.Request)
@@ -151,9 +176,10 @@ func FinishStart2FASecureSessionByPasskey(c *gin.Context) {
 		LastUsedAt: time.Now().Unix(),
 	})
 
-	sessionId := user.SetSecureSessionID(u.ID)
+	sessionId := user.SetSecureSessionID(u.ID, u.MFAVersion)
 
 	c.JSON(http.StatusOK, gin.H{
-		"session_id": sessionId,
+		"session_id":  sessionId,
+		"session_ttl": int(user.SecureSessionDuration().Seconds()),
 	})
 }

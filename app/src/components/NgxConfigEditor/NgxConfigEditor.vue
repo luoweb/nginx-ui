@@ -14,7 +14,17 @@ const { ngxConfig, curServerIdx } = storeToRefs(ngxConfigStore)
 const route = useRoute()
 
 onMounted(() => {
-  curServerIdx.value = Number.parseInt((route.query?.server_idx ?? 0) as string)
+  // Only restore the tab from the URL when it names one; otherwise keep the
+  // index the caller selected (e.g. the TLS server in the add-site wizard).
+  // setNgxConfig() clamps the index again once a config is loaded.
+  const serverIdx = Number(route.query?.server_idx)
+  const serverCount = ngxConfig.value.servers?.length ?? 0
+  const isValidIdx = route.query?.server_idx !== undefined
+    && Number.isInteger(serverIdx)
+    && serverIdx >= 0
+    && (serverCount === 0 || serverIdx < serverCount)
+  if (isValidIdx)
+    curServerIdx.value = serverIdx
 })
 
 const activeKey = ref(['3'])
@@ -27,29 +37,30 @@ const activeKey = ref(['3'])
     <ACollapse
       v-model:active-key="activeKey"
       ghost
+      :items="[
+        { key: '1', label: $gettext('Custom') },
+        { key: '2', label: 'Upstream' },
+        { key: '3', label: 'Server' },
+      ]"
     >
-      <ACollapsePanel
-        key="1"
-        :header="$gettext('Custom')"
-      >
-        <div class="mb-4">
+      <template #contentRender="{ item }">
+        <div
+          v-if="item.key === '1'"
+          class="mb-4"
+        >
           <CodeEditor
             v-model:content="ngxConfig.custom"
             default-height="150px"
           />
         </div>
-      </ACollapsePanel>
-      <ACollapsePanel
-        key="2"
-        header="Upstream"
-      >
-        <NgxUpstream />
-      </ACollapsePanel>
-      <ACollapsePanel
-        key="3"
-        header="Server"
-      >
-        <NgxServer :context>
+        <NgxUpstream
+          v-else-if="item.key === '2'"
+          :context
+        />
+        <NgxServer
+          v-else-if="item.key === '3'"
+          :context
+        >
           <template
             v-for="(_, key) in $slots"
             :key="key"
@@ -61,7 +72,7 @@ const activeKey = ref(['3'])
             />
           </template>
         </NgxServer>
-      </ACollapsePanel>
+      </template>
     </ACollapse>
   </div>
 </template>

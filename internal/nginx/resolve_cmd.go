@@ -2,79 +2,134 @@ package nginx
 
 import (
 	"os/exec"
-	"runtime"
+	"sync"
+	"time"
 
 	"github.com/0xJacky/Nginx-UI/settings"
 	"github.com/uozi-tech/cosy/logger"
 )
 
+type nginxStringCache struct {
+	mutex sync.Mutex
+	value string
+	// failedAt is when getOrRetry last loaded nothing.
+	failedAt time.Time
+}
+
+func (c *nginxStringCache) get(loader func() string) string {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.value == "" {
+		c.value = loader()
+	}
+	return c.value
+}
+
+// getOrRetry is get for a loader that can fail. An empty result is
+// remembered for retryAfter, so callers in between get "" at once instead of
+// each running the loader again: on a container or SSH target every run is a
+// round trip, and validation may ask once per configuration file.
+func (c *nginxStringCache) getOrRetry(retryAfter time.Duration, loader func() string) string {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.value != "" {
+		return c.value
+	}
+	if !c.failedAt.IsZero() && time.Since(c.failedAt) < retryAfter {
+		return ""
+	}
+	c.value = loader()
+	if c.value == "" {
+		c.failedAt = time.Now()
+	} else {
+		c.failedAt = time.Time{}
+	}
+	return c.value
+}
+
+func (c *nginxStringCache) set(value string) {
+	c.mutex.Lock()
+	c.value = value
+	c.failedAt = time.Time{}
+	c.mutex.Unlock()
+}
+
 var (
-	nginxSbinPath string
-	nginxVOutput  string
-	nginxTOutput  string
+	nginxSbinPathCache nginxStringCache
+	nginxVOutputCache  nginxStringCache
+	nginxTOutputCache  nginxStringCache
 )
+
+// resetPathCaches drops everything derived from the target nginx. The values
+// describe one control target, so switching targets must not keep serving the
+// previous one.
+func resetPathCaches() {
+	nginxSbinPathCache.set("")
+	nginxVOutputCache.set("")
+	nginxTOutputCache.set("")
+	nginxPrefixCache.set("")
+	nginxPIDPathCache.set("")
+}
 
 // Returns the path to the nginx executable
 func getNginxSbinPath() string {
-	// load from cache
-	if nginxSbinPath != "" {
-		return nginxSbinPath
-	}
-
-	// load from settings
+	// The configured path is read on every call so a settings change takes
+	// effect without a restart. Only the discovered path is cached.
 	if settings.NginxSettings.SbinPath != "" {
-		nginxSbinPath = settings.NginxSettings.SbinPath
-		return nginxSbinPath
+		return settings.NginxSettings.SbinPath
 	}
 
-	// load from system
-	var path string
-	var err error
-	if runtime.GOOS == "windows" {
-		path, err = exec.LookPath("nginx.exe")
-	} else {
-		path, err = exec.LookPath("nginx")
+	// The binary runs on another machine in every non-local mode, so a lookup
+	// in this container's PATH would name a path the target may not have.
+	switch settings.NginxSettings.ControlMode() {
+	case settings.ControlModeHostViaSSH:
+		return settings.NginxSettings.GetHostSbinPath()
+	case settings.ControlModeExternalContainer:
+		// docker exec resolves the bare name through the container's PATH,
+		// exactly as the `nginx -t` fallback already does.
+		return "nginx"
 	}
-	if err == nil {
-		nginxSbinPath = path
-		return nginxSbinPath
-	}
-	return nginxSbinPath
+
+	return nginxSbinPathCache.get(func() string {
+		var path string
+		var err error
+		if targetGOOS() == "windows" {
+			path, err = exec.LookPath("nginx.exe")
+		} else {
+			path, err = exec.LookPath("nginx")
+		}
+		if err == nil {
+			return path
+		}
+		return ""
+	})
 }
 
+// nginxVRetryAfter is how long a failed `nginx -V` is remembered before it
+// is run again.
+const nginxVRetryAfter = 30 * time.Second
+
 func getNginxV() string {
-	// load from cache
-	if nginxVOutput != "" {
-		return nginxVOutput
-	}
-
-	// load from system
-	exePath := getNginxSbinPath()
-	out, err := execCommand(exePath, "-V")
-	if err != nil {
-		logger.Error(err)
-		return ""
-	}
-
-	nginxVOutput = out
-	return nginxVOutput
+	return nginxVOutputCache.getOrRetry(nginxVRetryAfter, func() string {
+		exePath := getNginxSbinPath()
+		out, err := execCommand(exePath, "-V")
+		if err != nil {
+			logger.Error(err)
+			return ""
+		}
+		return out
+	})
 }
 
 // getNginxT executes nginx -T and returns the output
 func getNginxT() string {
-	// load from cache
-	if nginxTOutput != "" {
-		return nginxTOutput
-	}
-
-	// load from system
-	exePath := getNginxSbinPath()
-	out, err := execCommand(exePath, "-T")
-	if err != nil {
-		logger.Error(err)
-		return ""
-	}
-
-	nginxTOutput = out
-	return nginxTOutput
+	return nginxTOutputCache.get(func() string {
+		exePath := getNginxSbinPath()
+		out, err := execCommand(exePath, "-T")
+		if err != nil {
+			logger.Error(err)
+			return ""
+		}
+		return out
+	})
 }

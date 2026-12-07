@@ -2,9 +2,9 @@ package config
 
 import (
 	"net/http"
-	"os"
 	"time"
 
+	"github.com/0xJacky/Nginx-UI/api"
 	"github.com/0xJacky/Nginx-UI/internal/config"
 	"github.com/0xJacky/Nginx-UI/internal/helper"
 	"github.com/0xJacky/Nginx-UI/internal/nginx"
@@ -18,6 +18,10 @@ func AddConfig(c *gin.Context) {
 	var json struct {
 		config.SyncConfigPayload
 		SyncNodeIds []uint64 `json:"sync_node_ids"`
+		// AllowRestrictedDirectives asks to keep the restricted js_*, perl*
+		// and load_module statements in the content. It is honoured only for
+		// an interactive administrator with a verified two-factor session.
+		AllowRestrictedDirectives bool `json:"allow_restricted_directives"`
 	}
 
 	if !cosy.BindAndValid(c, &json) {
@@ -43,39 +47,64 @@ func AddConfig(c *gin.Context) {
 		return
 	}
 
-	err = config.ValidateConfigFile(path, content)
+	allowRestricted := api.AllowRestrictedDirectives(c, json.AllowRestrictedDirectives)
+	if err = config.ValidateConfigFileWithRestricted(path, content, allowRestricted); err != nil {
+		api.ConfigSaveError(c, path, content, err)
+		return
+	}
+
+	if rejectManagedSiteFile(c, path) {
+		return
+	}
+
+	if !json.Overwrite {
+		exists, existsErr := nginx.Exists(path)
+		if existsErr != nil {
+			cosy.ErrHandler(c, existsErr)
+			return
+		}
+		if exists {
+			c.JSON(http.StatusNotAcceptable, gin.H{
+				"message": "File exists",
+			})
+			return
+		}
+	}
+
+	// check if the dir exists, if not, use mkdirAll to create the dir
+	dirExists, err := nginx.Exists(dir)
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
 	}
-
-	if !json.Overwrite && helper.FileExists(path) {
-		c.JSON(http.StatusNotAcceptable, gin.H{
-			"message": "File exists",
-		})
-		return
-	}
-
-	// check if the dir exists, if not, use mkdirAll to create the dir
-	if !helper.FileExists(dir) {
-		err = os.MkdirAll(dir, 0755)
+	if !dirExists {
+		err = nginx.MkdirAll(dir, 0755)
 		if err != nil {
 			cosy.ErrHandler(c, err)
 			return
 		}
 	}
 
-	err = os.WriteFile(path, []byte(content), 0644)
-	if err != nil {
+	// Hold the apply lock for the whole write -> test -> reload sequence so a
+	// concurrent mutation cannot make this request fail on somebody else's file.
+	release := config.LockApply()
+	defer release()
+
+	tx := &config.FileTransaction{}
+	if err = tx.Write(path, []byte(content), 0644); err != nil {
+		cosy.ErrHandler(c, config.RollbackError(err, tx.Rollback))
+		return
+	}
+
+	// A file Nginx rejects must not survive on disk. The running instance keeps
+	// its valid in-memory configuration, so an untested write only breaks the
+	// next Nginx start. A newly created file is removed by the rollback.
+	if err = tx.TestAndReload(); err != nil {
 		cosy.ErrHandler(c, err)
 		return
 	}
 
-	res := nginx.Control(nginx.Reload)
-	if res.IsError() {
-		res.RespError(c)
-		return
-	}
+	api.RecordRestrictedDirectiveSave(c, path, content, allowRestricted)
 
 	q := query.Config
 	_, err = q.Where(q.Filepath.Eq(path)).Delete()
@@ -97,7 +126,7 @@ func AddConfig(c *gin.Context) {
 		return
 	}
 
-	err = config.SyncToRemoteServer(cfg)
+	err = config.SyncToRemoteServer(c.Request.Context(), cfg, api.ActorName(c))
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return

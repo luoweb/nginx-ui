@@ -2,9 +2,63 @@
 import type { CustomRenderArgs, StdTableColumn } from '@uozi-admin/curd'
 import type { AutoBackup } from '@/api/backup'
 import { datetimeRender, StdCurd } from '@uozi-admin/curd'
-import { FormItem, Input, Tag } from 'ant-design-vue'
-import { autoBackup } from '@/api/backup'
-import { CronEditor, StorageConfigEditor } from './components'
+import { FormItem, Input, Tag } from 'antdv-next'
+import { autoBackup, runAutoBackup } from '@/api/backup'
+import { CronEditor, StorageConfigEditor, StoredBackups } from './components'
+import { isPluginStorageType, loadPluginBackends, pluginBackends, storageTypeLabel } from './pluginStorage'
+
+const { message } = useGlobalApp()
+const curd = useTemplateRef('curd')
+const runningStates = ref<Record<number, boolean>>({})
+
+// The task whose stored backups are shown.
+const storedBackupsRecord = ref<AutoBackup>()
+const storedBackupsOpen = ref(false)
+
+function showStoredBackups(record: AutoBackup) {
+  storedBackupsRecord.value = record
+  storedBackupsOpen.value = true
+}
+
+onMounted(() => loadPluginBackends(true))
+
+// Reactive, so the plugin backends appear once they are loaded.
+const storageTypeSearchOptions = computed(() => [
+  {
+    label: $gettext('Local'),
+    value: 'local',
+  },
+  {
+    label: $gettext('S3'),
+    value: 's3',
+  },
+  ...pluginBackends.value.map(backend => ({ label: backend.name, value: backend.type })),
+])
+
+function getErrorMessage(error: unknown) {
+  if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string')
+    return error.message
+
+  return ''
+}
+
+async function handleRunAutoBackup(record: AutoBackup) {
+  if (!record.id)
+    return
+
+  runningStates.value[record.id] = true
+  try {
+    await runAutoBackup(record.id)
+    message.success($gettext('Backup completed successfully'))
+    curd.value?.refresh()
+  }
+  catch (error) {
+    message.error(getErrorMessage(error) || $gettext('Failed to run backup'))
+  }
+  finally {
+    runningStates.value[record.id] = false
+  }
+}
 
 const columns: StdTableColumn[] = [
   {
@@ -37,8 +91,14 @@ const columns: StdTableColumn[] = [
       },
       select: {
         options: [
-          { label: $gettext('Nginx and Nginx UI Config'), value: 'nginx_and_nginx_ui' },
-          { label: $gettext('Custom Directory'), value: 'custom_dir' },
+          {
+            label: $gettext('Nginx and Nginx UI Config'),
+            value: 'nginx_and_nginx_ui',
+          },
+          {
+            label: $gettext('Custom Directory'),
+            value: 'custom_dir',
+          },
         ],
       },
     },
@@ -69,20 +129,13 @@ const columns: StdTableColumn[] = [
   {
     title: () => $gettext('Storage Type'),
     dataIndex: 'storage_type',
-    customRender: ({ text }: CustomRenderArgs) => {
-      const typeMap = {
-        local: $gettext('Local'),
-        s3: $gettext('S3'),
-      }
-      return typeMap[text as keyof typeof typeMap] || text
-    },
+    customRender: ({ text }: CustomRenderArgs) => storageTypeLabel(text as string),
     search: {
       type: 'select',
       select: {
-        options: [
-          { label: $gettext('Local'), value: 'local' },
-          { label: $gettext('S3'), value: 's3' },
-        ],
+        get options() {
+          return storageTypeSearchOptions.value
+        },
       },
     },
     sorter: true,
@@ -129,9 +182,20 @@ const columns: StdTableColumn[] = [
       }
 
       if (dayOfMonth === '*' && month === '*' && dayOfWeek !== '*') {
-        const weekDays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+        const weekDays = [
+          'Sunday',
+          'Monday',
+          'Tuesday',
+          'Wednesday',
+          'Thursday',
+          'Friday',
+          'Saturday',
+        ]
         const dayName = weekDays[Number.parseInt(dayOfWeek)] || 'Sunday'
-        return $gettext('Weekly on %{day} at %{time}', { day: $gettext(dayName), time: timeStr })
+        return $gettext('Weekly on %{day} at %{time}', {
+          day: $gettext(dayName),
+          time: timeStr,
+        })
       }
 
       if (dayOfMonth !== '*' && month === '*' && dayOfWeek === '*') {
@@ -157,6 +221,27 @@ const columns: StdTableColumn[] = [
     pure: true,
   },
   {
+    title: () => $gettext('Backups to Keep'),
+    dataIndex: 'retention_count',
+    customRender: ({ text }: CustomRenderArgs) => {
+      return text > 0
+        ? text
+        : $gettext('All')
+    },
+    edit: {
+      type: 'inputNumber',
+      inputNumber: {
+        min: 0,
+        precision: 0,
+        defaultValue: 0,
+      },
+      formItem: {
+        label: () => $gettext('Backups to Keep (0 keeps all)'),
+      },
+    },
+    pure: true,
+  },
+  {
     title: () => $gettext('Status'),
     dataIndex: 'enabled',
     customRender: ({ text }: CustomRenderArgs) => {
@@ -171,8 +256,14 @@ const columns: StdTableColumn[] = [
       type: 'select',
       select: {
         options: [
-          { label: $gettext('Enabled'), value: 1 },
-          { label: $gettext('Disabled'), value: 0 },
+          {
+            label: $gettext('Enabled'),
+            value: 1,
+          },
+          {
+            label: $gettext('Disabled'),
+            value: 0,
+          },
         ],
       },
     },
@@ -191,12 +282,23 @@ const columns: StdTableColumn[] = [
     dataIndex: 'last_backup_status',
     customRender: ({ text, record }: CustomRenderArgs) => {
       const statusMap = {
-        pending: { color: 'orange', text: $gettext('Pending') },
-        success: { color: 'green', text: $gettext('Success') },
-        failed: { color: 'red', text: $gettext('Failed') },
+        pending: {
+          color: 'orange',
+          text: $gettext('Pending'),
+        },
+        success: {
+          color: 'green',
+          text: $gettext('Success'),
+        },
+        failed: {
+          color: 'red',
+          text: $gettext('Failed'),
+        },
       }
       const status = statusMap[text as keyof typeof statusMap]
-      const statusTag = status ? <Tag color={status.color}>{status.text}</Tag> : text
+      const statusTag = status
+        ? <Tag color={status.color}>{status.text}</Tag>
+        : text
 
       // Show error message below failed status
       if (text === 'failed' && record.last_backup_error) {
@@ -216,9 +318,18 @@ const columns: StdTableColumn[] = [
       type: 'select',
       select: {
         options: [
-          { label: $gettext('Pending'), value: 'pending' },
-          { label: $gettext('Success'), value: 'success' },
-          { label: $gettext('Failed'), value: 'failed' },
+          {
+            label: $gettext('Pending'),
+            value: 'pending',
+          },
+          {
+            label: $gettext('Success'),
+            value: 'success',
+          },
+          {
+            label: $gettext('Failed'),
+            value: 'failed',
+          },
         ],
       },
     },
@@ -270,6 +381,12 @@ const columns: StdTableColumn[] = [
     hiddenInEdit: true,
   },
   {
+    title: () => $gettext('Storage Configuration'),
+    dataIndex: 'storage_config',
+    hiddenInTable: true,
+    hiddenInEdit: true,
+  },
+  {
     title: () => $gettext('Actions'),
     dataIndex: 'actions',
     fixed: 'right',
@@ -279,10 +396,35 @@ const columns: StdTableColumn[] = [
 
 <template>
   <StdCurd
+    ref="curd"
     :title="$gettext('Auto Backup')"
     :columns="columns"
     :api="autoBackup"
     disable-export
+  >
+    <template #beforeActions="{ record }">
+      <AButton
+        type="link"
+        size="small"
+        :loading="runningStates[record.id] || false"
+        @click="handleRunAutoBackup(record as AutoBackup)"
+      >
+        {{ $gettext('Backup Now') }}
+      </AButton>
+      <AButton
+        v-if="isPluginStorageType(record.storage_type)"
+        type="link"
+        size="small"
+        @click="showStoredBackups(record as AutoBackup)"
+      >
+        {{ $gettext('Stored Backups') }}
+      </AButton>
+    </template>
+  </StdCurd>
+
+  <StoredBackups
+    v-model:open="storedBackupsOpen"
+    :record="storedBackupsRecord"
   />
 </template>
 

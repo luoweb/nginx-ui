@@ -1,25 +1,40 @@
 <script setup lang="ts">
+import type { SelectProps } from 'antdv-next'
 import type { Node } from '@/api/node'
 import type { ReleaseInfo } from '@/api/upgrade'
 import { cloneDeep } from 'lodash'
 import { marked } from 'marked'
 import upgrade from '@/api/upgrade'
-import { useWebSocket } from '@/lib/websocket'
+import { TwoFACancelledError } from '@/components/TwoFA/use2FAModal'
+import { useUpgrade } from '@/composables/useUpgrade'
 
 const emit = defineEmits(['success'])
+const upgrader = useUpgrade()
 
 const route = useRoute()
 const visible = ref(false)
-const nodeIds = ref<number[]>([])
 const nodes = ref<Node[]>([])
 const channel = ref('stable')
+const channelOptions = computed<SelectProps['options']>(() => [
+  {
+    label: $gettext('Stable'),
+    value: 'stable',
+  },
+  {
+    label: $gettext('Pre-release'),
+    value: 'prerelease',
+  },
+  {
+    label: $gettext('Development'),
+    value: 'dev',
+  },
+])
 const nodeNames = computed(() => nodes.value.map(v => v.name).join(', '))
 const loading = ref(false)
 
 const data = ref<ReleaseInfo>({} as ReleaseInfo)
 
-const modalVisible = ref(false)
-const modalClosable = ref(false)
+const upgrading = ref(false)
 const getReleaseError = ref(false)
 const progressPercent = ref(0)
 const progressStatus = ref('active') as Ref<'normal' | 'active' | 'success' | 'exception'>
@@ -60,10 +75,11 @@ function getLatestRelease() {
 }
 
 function open(selectedNodeIds: Ref<number[]>, selectedNodes: Ref<Node[]>) {
+  if (upgrading.value)
+    return
   showLogContainer.value = false
   visible.value = true
-  nodeIds.value = selectedNodeIds.value
-  nodes.value = cloneDeep(selectedNodes.value)
+  nodes.value = cloneDeep(selectedNodes.value.filter(node => node.id > 0 && selectedNodeIds.value.includes(node.id)))
   getLatestRelease()
 }
 
@@ -78,72 +94,77 @@ const dryRun = computed(() => {
 })
 
 async function performUpgrade() {
-  showLogContainer.value = true
-  progressStatus.value = 'active'
-  modalClosable.value = false
-  modalVisible.value = true
-  progressPercent.value = 0
-  logContainer.value!.innerHTML = ''
+  if (upgrading.value || nodes.value.length === 0)
+    return
+  upgrading.value = true
 
-  log($gettext('Upgrading Nginx UI, please wait...'))
+  try {
+    let secureSessionId = await upgrader.authorize()
+    showLogContainer.value = true
+    progressStatus.value = 'active'
+    progressPercent.value = 0
+    logContainer.value!.innerHTML = ''
+    log($gettext('Upgrading Nginx UI, please wait...'))
 
-  const nodesNum = nodes.value.length
+    let hasFailed = false
+    let hasUpgraded = false
+    const nodesNum = nodes.value.length
 
-  for (let i = 0; i < nodesNum; i++) {
-    await new Promise(resolve => {
-      const { ws } = useWebSocket(`/api/upgrade/perform?x_node_id=${nodeIds.value[i]}`, false)
-      const socket = ws.value!
-
-      let last = 0
-
-      socket.onopen = () => {
-        socket.send(JSON.stringify({
-          dry_run: dryRun.value,
-          channel: channel.value,
+    for (let i = 0; i < nodesNum; i++) {
+      if (i > 0)
+        secureSessionId = await upgrader.authorize()
+      try {
+        await upgrader.perform({
+          nodeId: nodes.value[i].id,
+          secureSessionId,
+          control: { dry_run: dryRun.value, channel: channel.value },
+          target: data.value.tag_name || data.value.name,
+          onLog: log,
+          onProgress: progress => {
+            progressPercent.value = (100 * i + progress) / nodesNum
+          },
+        })
+        if (dryRun.value) {
+          log($gettext('Dry run completed for %{node}. No changes were made.', { node: nodes.value[i].name }))
+        }
+        else {
+          hasUpgraded = true
+          log($gettext('Upgraded Nginx UI on %{node} successfully 🎉', { node: nodes.value[i].name }))
+        }
+      }
+      catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError')
+          return
+        hasFailed = true
+        progressStatus.value = 'exception'
+        log($gettext('Upgrade failed for %{node}: %{error}', {
+          node: nodes.value[i].name,
+          error: error instanceof Error
+            ? error.message
+            : String(error),
         }))
       }
-      let isFailed = false
+    }
 
-      socket.onmessage = async m => {
-        const r = JSON.parse(m.data)
-        if (r.message)
-          log(r.message)
-        switch (r.status) {
-          case 'info':
-            progressPercent.value += (10 / nodesNum)
-            break
-          case 'progress':
-            progressPercent.value += ((r.progress - last) / 2) / nodesNum
-            last = r.progress
-            break
-          case 'error':
-            log('Upgraded successfully')
-            isFailed = true
-            break
-          default:
-            modalClosable.value = true
-            break
-        }
-      }
-
-      socket.onerror = () => {
-        resolve({})
-      }
-
-      socket.onclose = async () => {
-        resolve({})
-
-        progressPercent.value = 100 * ((i + 1) / nodesNum)
-        if (!isFailed)
-          log($gettext('Upgraded Nginx UI on %{node} successfully 🎉', { node: nodes.value[i].name }))
-
-        if (i + 1 === nodesNum) {
-          progressStatus.value = 'success'
-          modalClosable.value = true
-          emit('success')
-        }
-      }
-    })
+    progressStatus.value = hasFailed ? 'exception' : 'success'
+    if (hasUpgraded && !hasFailed)
+      emit('success')
+  }
+  catch (error) {
+    if (showLogContainer.value) {
+      progressStatus.value = 'exception'
+      log(error instanceof TwoFACancelledError
+        ? $gettext('Upgrade cancelled.')
+        : error instanceof Error
+          ? error.message
+          : String(error))
+    }
+    else if (!(error instanceof TwoFACancelledError)) {
+      throw error
+    }
+  }
+  finally {
+    upgrading.value = false
   }
 }
 </script>
@@ -152,8 +173,10 @@ async function performUpgrade() {
   <AModal
     v-model:open="visible"
     :title="$gettext('Batch Upgrade')"
-    :footer="false"
+    :footer="null"
     :mask="false"
+    :closable="!upgrading"
+    :keyboard="!upgrading"
     width="800px"
   >
     <AForm layout="vertical">
@@ -161,17 +184,11 @@ async function performUpgrade() {
         :label="$gettext('Channel')"
         class="max-w-40"
       >
-        <ASelect v-model:value="channel">
-          <ASelectOption key="stable">
-            {{ $gettext('Stable') }}
-          </ASelectOption>
-          <ASelectOption key="prerelease">
-            {{ $gettext('Pre-release') }}
-          </ASelectOption>
-          <ASelectOption key="dev">
-            {{ $gettext('Development') }}
-          </ASelectOption>
-        </ASelect>
+        <ASelect
+          v-model:value="channel"
+          :options="channelOptions"
+          :disabled="upgrading"
+        />
       </AFormItem>
     </AForm>
 
@@ -179,8 +196,7 @@ async function performUpgrade() {
       <AAlert
         v-if="getReleaseError"
         type="error"
-        :title="$gettext('Get release information error')"
-        :message="getReleaseError"
+        :title="getReleaseError"
         banner
       />
       <template v-else>
@@ -190,7 +206,7 @@ async function performUpgrade() {
           v-if="dryRun"
           type="info"
           class="mb-4"
-          :message="$gettext('Dry run mode enabled')"
+          :title="$gettext('Dry run mode enabled')"
           banner
         />
 
@@ -241,6 +257,7 @@ async function performUpgrade() {
           <AButton
             v-if="!showLogContainer"
             type="primary"
+            :loading="upgrading"
             @click="performUpgrade"
           >
             {{ $gettext('Perform') }}

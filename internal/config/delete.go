@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/0xJacky/Nginx-UI/internal/helper"
 	"github.com/0xJacky/Nginx-UI/internal/nginx"
 	"github.com/0xJacky/Nginx-UI/query"
 )
@@ -98,12 +97,12 @@ func ValidateDeletePath(fullPath string) error {
 
 // IsUnderNginxConfDir checks if the given path is under nginx config directory
 func IsUnderNginxConfDir(path, nginxConfPath string) bool {
-	return helper.IsUnderDirectory(path, nginxConfPath)
+	return nginx.IsUnderDirectory(path, nginxConfPath)
 }
 
 // CheckFileExists checks if file or directory exists and returns file info
 func CheckFileExists(fullPath string) (os.FileInfo, error) {
-	stat, err := os.Stat(fullPath)
+	stat, err := nginx.Stat(fullPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrFileNotFound

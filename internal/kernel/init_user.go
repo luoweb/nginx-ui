@@ -3,8 +3,11 @@ package kernel
 import (
 	"context"
 
+	"github.com/0xJacky/Nginx-UI/internal/mcp"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/uozi-tech/cosy"
+	"github.com/uozi-tech/cosy/logger"
+	"gorm.io/gorm"
 )
 
 func InitUser(ctx context.Context) {
@@ -25,5 +28,18 @@ func InitUser(ctx context.Context) {
 
 	// if user is found, check if the user is deleted
 	// if the user is deleted, restore the user
-	db.Unscoped().Where("id = ?", 1).Update("deleted_at", nil)
+	if user.DeletedAt == nil {
+		return
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Unscoped().Model(&model.User{}).Where("id = ?", 1).Update("deleted_at", nil).Error; err != nil {
+			return err
+		}
+		// The service tokens the user created ended with the account, so
+		// restoring it must not bring them back.
+		return mcp.RevokeServiceTokensByCreator(tx, 1)
+	})
+	if err != nil {
+		logger.Error("Failed to restore the initial user:", err)
+	}
 }

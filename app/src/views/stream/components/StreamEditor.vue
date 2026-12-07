@@ -1,5 +1,6 @@
 <script lang="ts" setup>
-import { HistoryOutlined, LoadingOutlined } from '@ant-design/icons-vue'
+import { HistoryOutlined, LoadingOutlined } from '@antdv-next/icons'
+import { AccessControlCard, useAccessControlStore } from '@/components/AccessControl'
 import CodeEditor from '@/components/CodeEditor'
 import ConfigHistory from '@/components/ConfigHistory'
 import FooterToolBar from '@/components/FooterToolbar'
@@ -24,6 +25,15 @@ const upstreamTargets = computed(() => {
   return data.value.proxy_targets || []
 })
 
+// The access control card and the right panel read the access state of the
+// open stream from this store.
+const accessControl = useAccessControlStore()
+watch(advanceMode, value => {
+  accessControl.advanced = value
+}, { immediate: true })
+onMounted(() => accessControl.activate())
+onBeforeUnmount(() => accessControl.deactivate())
+
 async function save() {
   try {
     await store.save()
@@ -38,8 +48,8 @@ async function save() {
 </script>
 
 <template>
-  <ASpin :spinning="loading" :indicator="LoadingOutlined">
-    <ACard class="mb-4" :bordered="false">
+  <ASpin :spinning="loading" :indicator="h(LoadingOutlined)">
+    <ACard class="mb-4" variant="borderless">
       <template #title>
         <span style="margin-right: 10px">{{ $gettext('Edit %{n}', { n: name }) }}</span>
         <ATag
@@ -102,7 +112,7 @@ async function save() {
             <div v-if="parseErrorStatus">
               <AAlert
                 banner
-                :message="$gettext('Nginx Configuration Parse Error')"
+                :title="$gettext('Nginx Configuration Parse Error')"
                 :description="parseErrorMessage"
                 type="error"
                 show-icon
@@ -130,7 +140,11 @@ async function save() {
             <NgxConfigEditor
               :enabled="status === ConfigStatus.Enabled"
               context="stream"
-            />
+            >
+              <template #tab-content="{ tabIdx }">
+                <AccessControlCard :server-idx="tabIdx" context="stream" />
+              </template>
+            </NgxConfigEditor>
           </div>
         </Transition>
       </div>

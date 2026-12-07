@@ -9,6 +9,9 @@ env:
   DEVELOP_BRANCH: dev
   WEBLATE_BRANCH: weblate
 
+permissions:
+  contents: read
+
 jobs:
   check:
     name: Check Branches
@@ -18,8 +21,9 @@ jobs:
         ahead: ${{ steps.check.outputs.ahead }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ env.DEVELOP_BRANCH }}
           clean: false
           fetch-depth: 0
@@ -46,12 +50,14 @@ jobs:
       WEBLATE_TOKEN: ${{ secrets.WEBLATE_TOKEN }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.14.4'
+          python-version: '3.15.2'
 
       - name: Install wlc
         run: pip install wlc
@@ -65,12 +71,16 @@ jobs:
   sync-branch:
     name: Sync Weblate Branch
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     needs: [check, force-update]
     if: ${{ needs.check.outputs.ahead > 0 || needs.check.outputs.behind > 0 && always() }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
+          # persist-credentials stays on here: the push below is authenticated
+          # by the credential this checkout stores.
           ref: ${{ env.DEVELOP_BRANCH }}
           fetch-depth: 0
 

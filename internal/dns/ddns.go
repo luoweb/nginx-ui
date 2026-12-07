@@ -20,7 +20,20 @@ import (
 const (
 	minDDNSIntervalSeconds     = 60
 	defaultDDNSIntervalSeconds = 300
-	ipDetectTimeout            = 8 * time.Second
+
+	// ipDetectAttemptTimeout bounds a single public IP endpoint attempt (DNS,
+	// connect, TLS and reading the tiny text body). 4s covers that comfortably
+	// even on a ~300ms RTT link, yet keeps the worst case, where every endpoint
+	// in a list hangs, at 8 x 4s = 32s per family. Families are probed
+	// concurrently, so that stays below the 60s minimum DDNS interval and
+	// acceptable for the interactive config save that also resolves IPs.
+	// Pinning makes a missing route fail at dial time, so in practice only
+	// endpoints that accept a connection and stall cost the full 4s.
+	ipDetectAttemptTimeout = 4 * time.Second
+
+	// cloudFallbackIPEndpoint is served by nginx-ui-cloud. The hostname is
+	// dual-stack and answers with the address the client connected from.
+	cloudFallbackIPEndpoint = "https://cloud.nginxui.com/ip"
 
 	// DDNS IP version selectors persisted in DDNSConfig.IPVersion and accepted by the API.
 	DDNSIPVersionIPv4     = "ipv4"
@@ -35,21 +48,44 @@ const (
 var ddnsFamilyFailureGrace = 1 * time.Hour
 
 var (
+	// Public IP echo services, tried in order. Services reachable from mainland
+	// China are mixed in near the top, because the others often time out there
+	// (#2104). Single-family hostnames come first, and dual-stack ones are
+	// fine because each probe is pinned to its family. Our own
+	// cloudFallbackIPEndpoint is always last, so it only sees traffic when
+	// every third-party service fails.
 	ipv4Endpoints = []string{
+		"https://ipv4.ddnspod.com",
 		"https://api.ipify.org",
+		"https://ip.3322.net",
 		"https://ipv4.icanhazip.com",
 		"https://v4.ident.me",
 		"https://ipv4.ifconfig.co",
 		"https://myip.ipip.net",
+		cloudFallbackIPEndpoint,
 	}
 	ipv6Endpoints = []string{
-		"https://api64.ipify.org",
+		"https://ipv6.ddnspod.com",
+		"https://speed.neu6.edu.cn/getIP.php",
 		"https://ipv6.icanhazip.com",
 		"https://v6.ident.me",
 		"https://ipv6.ifconfig.co",
 		"https://myip.ipip.net",
+		"https://api64.ipify.org",
+		cloudFallbackIPEndpoint,
 	}
 	ipRegex = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}|(?:\d{1,3}\.){3}\d{1,3}`)
+
+	// ipProbeClients pins each probe to its address family. A dual-stack
+	// endpoint reached through an unpinned client answers over whichever family
+	// the dialer picks, so an IPv6 probe can come back with an IPv4 address.
+	// Pinning also makes a host without an IPv6 route fail the IPv6 probe fast
+	// instead of waiting for a timeout.
+	ipProbeClients = map[ipFamily]*http.Client{
+		ipFamilyAny: newIPProbeClient("tcp"),
+		ipFamilyV4:  newIPProbeClient("tcp4"),
+		ipFamilyV6:  newIPProbeClient("tcp6"),
+	}
 )
 
 type ipFamily int
@@ -191,7 +227,12 @@ func (s *Service) UpdateDDNSConfigWithDetails(ctx context.Context, domainID uint
 				continue
 			}
 
-			if namedRecords := recordsByName[strings.ToLower(trimmed)]; len(namedRecords) > 0 {
+			// Past the ID lookup the value is a record name, which the provider
+			// reports and stores as punycode. An ID stays verbatim because it is
+			// opaque and may be case sensitive.
+			name := ToASCIIName(trimmed)
+
+			if namedRecords := recordsByName[name]; len(namedRecords) > 0 {
 				createdTargets, err := collectDDNSTargetsForNamedRecords(namedRecords, version, seenTargetIDs)
 				if err != nil {
 					return nil, err
@@ -210,7 +251,7 @@ func (s *Service) UpdateDDNSConfigWithDetails(ctx context.Context, domainID uint
 				ipSnapshot = &snapshot
 			}
 
-			createdTargets, err := createDDNSRecordsForMissingName(ctx, provider, domain.Domain, trimmed, version, *ipSnapshot)
+			createdTargets, err := createDDNSRecordsForMissingName(ctx, provider, domain.Domain, name, version, *ipSnapshot)
 			if err != nil {
 				rollbackCreatedDDNSRecords(ctx, provider, domain.Domain, createdRecords)
 				return nil, err
@@ -226,7 +267,16 @@ func (s *Service) UpdateDDNSConfigWithDetails(ctx context.Context, domainID uint
 		}
 
 		// §6.2-6.3 — Completion phase: dual-stack mode with cleanup on only.
+		//
+		// It only runs on names DDNS owns, i.e. names where every existing A/AAAA
+		// record is selected. A record the user left unselected is an explicit
+		// choice, so a name that has one keeps exactly the selected records:
+		// nothing there is paired, created or deleted (#1968).
+		var ownedNames []string
 		if isDualStackMode(version) && input.CleanupConflictingRecords {
+			ownedNames = collectOwnedDDNSNames(targets, records)
+		}
+		if len(ownedNames) > 0 {
 			if ipSnapshot == nil {
 				snap, _ := resolvePublicIPs(ctx, version)
 				ipSnapshot = &snap
@@ -242,27 +292,23 @@ func (s *Service) UpdateDDNSConfigWithDetails(ctx context.Context, domainID uint
 			}
 			policy := getDDNSIPVersionPolicy(version)
 			recordsByNameType := indexRecordsByNameAndType(records)
-			managedNames := collectUniqueLowercaseNames(targets)
 
-			for _, name := range managedNames {
+			for _, name := range ownedNames {
 				for _, family := range policy.families {
 					recordType, ipValue := familyToTypeAndIP(family, *ipSnapshot)
 					if recordType == "" {
 						continue
 					}
-					existing, hasExisting := lookupRecord(recordsByNameType, name, recordType)
 
 					if ipValue != "" {
-						// Family detected. Skip if user already covered it; otherwise pair/create.
+						// Family detected. Skip if the selection already covers it.
+						// An owned name has no unselected A/AAAA record, so the
+						// existence check is only a guard against creating a
+						// duplicate; the missing sibling is created otherwise.
 						if containsTargetForName(targets, name, recordType) {
 							continue
 						}
-						if hasExisting {
-							targets = append(targets, model.DDNSRecordTarget{
-								ID:   existing.ID,
-								Name: existing.Name,
-								Type: recordType,
-							})
+						if _, hasExisting := lookupRecord(recordsByNameType, name, recordType); hasExisting {
 							continue
 						}
 						ctxTimeout, cancel := context.WithTimeout(ctx, providerTimeout)
@@ -281,20 +327,23 @@ func (s *Service) UpdateDDNSConfigWithDetails(ctx context.Context, domainID uint
 						}
 						createdRecords = append(createdRecords, createdTarget)
 						targets = append(targets, createdTarget)
-					} else if hasExisting {
-						// Family undetected and a record exists at this name — delete it,
-						// removing the corresponding target if it was already selected.
+						continue
+					}
+
+					// Family undetected — delete the selected records of that family
+					// at this name so they stop pointing at a stale address.
+					for _, target := range findTargetsForName(targets, name, recordType) {
 						ctxTimeout, cancel := context.WithTimeout(ctx, providerTimeout)
-						err := provider.DeleteRecord(ctxTimeout, domain.Domain, existing.ID)
+						err := provider.DeleteRecord(ctxTimeout, domain.Domain, target.ID)
 						cancel()
 						if err != nil {
 							rollbackCreatedDDNSRecords(ctx, provider, domain.Domain, createdRecords)
 							return nil, cosy.WrapErrorWithParams(ErrDDNSRecordDeleteFailed, name, err.Error())
 						}
-						targets = removeTargetByID(targets, existing.ID)
+						targets = removeTargetByID(targets, target.ID)
 						deletedRecords = append(deletedRecords, model.DDNSRecordTarget{
-							ID:   existing.ID,
-							Name: existing.Name,
+							ID:   target.ID,
+							Name: target.Name,
 							Type: recordType,
 						})
 					}
@@ -489,6 +538,7 @@ func (s *Service) runDDNSUpdate(ctx context.Context, domainID uint64) error {
 			Name:     record.Name,
 			Content:  nextIP,
 			TTL:      record.TTL,
+			Line:     optionalString(record.Line),
 			Priority: record.Priority,
 			Weight:   record.Weight,
 			Proxied:  record.Proxied,
@@ -524,9 +574,6 @@ func resolvePublicIPs(ctx context.Context, ipVersion string) (ipSnapshot, error)
 	}
 	policy := getDDNSIPVersionPolicy(version)
 
-	ipCtx, cancel := context.WithTimeout(ctx, ipDetectTimeout)
-	defer cancel()
-
 	// Probe each family concurrently so a slow IPv6 lookup does not delay IPv4.
 	var (
 		wg               sync.WaitGroup
@@ -539,13 +586,13 @@ func resolvePublicIPs(ctx context.Context, ipVersion string) (ipSnapshot, error)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				ipv4Res, ipv4Err = fetchAnyIP(ipCtx, ipv4Endpoints, ipFamilyV4)
+				ipv4Res, ipv4Err = fetchAnyIP(ctx, ipv4Endpoints, ipFamilyV4)
 			}()
 		case ipFamilyV6:
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				ipv6Res, ipv6Err = fetchAnyIP(ipCtx, ipv6Endpoints, ipFamilyV6)
+				ipv6Res, ipv6Err = fetchAnyIP(ctx, ipv6Endpoints, ipFamilyV6)
 			}()
 		}
 	}
@@ -583,6 +630,30 @@ func resolvePublicIPs(ctx context.Context, ipVersion string) (ipSnapshot, error)
 	return snapshot, nil
 }
 
+// newIPProbeClient returns a client whose connections are dialed over the
+// given network ("tcp", "tcp4" or "tcp6"). It clones http.DefaultTransport so
+// proxy settings from the environment and the default connection limits stay
+// in effect. When a proxy is configured, the pinned network applies to the
+// connection to the proxy.
+func newIPProbeClient(network string) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, addr)
+	}
+	return &http.Client{Transport: transport}
+}
+
+func ipProbeClient(family ipFamily) *http.Client {
+	if client, ok := ipProbeClients[family]; ok {
+		return client
+	}
+	return ipProbeClients[ipFamilyAny]
+}
+
 func fetchIP(ctx context.Context, endpoint string, family ipFamily) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -592,7 +663,7 @@ func fetchIP(ctx context.Context, endpoint string, family ipFamily) (string, err
 	q.Set("format", "text")
 	req.URL.RawQuery = q.Encode()
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ipProbeClient(family).Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -611,16 +682,29 @@ func fetchIP(ctx context.Context, endpoint string, family ipFamily) (string, err
 	return parsed, nil
 }
 
+// fetchAnyIP tries the endpoints in order and returns the first valid address.
+// Each attempt gets its own ipDetectAttemptTimeout, so an endpoint that hangs
+// cannot use up the time the remaining fallbacks need.
 func fetchAnyIP(ctx context.Context, endpoints []string, family ipFamily) (string, error) {
 	var errs []string
 	for _, ep := range endpoints {
-		if ip, err := fetchIP(ctx, ep, family); err == nil {
-			return ip, nil
-		} else {
+		if err := ctx.Err(); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", ep, err))
+			break
 		}
+		ip, err := fetchIPWithTimeout(ctx, ep, family)
+		if err == nil {
+			return ip, nil
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", ep, err))
 	}
 	return "", errors.New(strings.Join(errs, "; "))
+}
+
+func fetchIPWithTimeout(ctx context.Context, endpoint string, family ipFamily) (string, error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, ipDetectAttemptTimeout)
+	defer cancel()
+	return fetchIP(attemptCtx, endpoint, family)
 }
 
 func parseIPString(val string, family ipFamily) (string, error) {
@@ -827,6 +911,14 @@ func fetchProviderRecords(ctx context.Context, provider Provider, domain string)
 	return provider.ListRecords(ctxWithTimeout, domain, RecordFilter{})
 }
 
+func optionalString(value string) *string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
 func indexRecordsByID(records []Record) map[string]Record {
 	result := make(map[string]Record, len(records))
 	for _, record := range records {
@@ -838,7 +930,7 @@ func indexRecordsByID(records []Record) map[string]Record {
 func indexRecordsByName(records []Record) map[string][]Record {
 	result := make(map[string][]Record, len(records))
 	for _, record := range records {
-		name := strings.ToLower(record.Name)
+		name := ToASCIIName(record.Name)
 		result[name] = append(result[name], record)
 	}
 	return result
@@ -847,7 +939,7 @@ func indexRecordsByName(records []Record) map[string][]Record {
 func indexRecordsByNameAndType(records []Record) map[string]map[string]Record {
 	result := make(map[string]map[string]Record, len(records))
 	for _, record := range records {
-		name := strings.ToLower(record.Name)
+		name := ToASCIIName(record.Name)
 		recordType := strings.ToUpper(record.Type)
 		if _, ok := result[name]; !ok {
 			result[name] = map[string]Record{}
@@ -864,7 +956,7 @@ func collectUniqueLowercaseNames(targets []model.DDNSRecordTarget) []string {
 	seen := make(map[string]struct{}, len(targets))
 	names := make([]string, 0, len(targets))
 	for _, t := range targets {
-		key := strings.ToLower(t.Name)
+		key := ToASCIIName(t.Name)
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -874,9 +966,55 @@ func collectUniqueLowercaseNames(targets []model.DDNSRecordTarget) []string {
 	return names
 }
 
-func containsTargetForName(targets []model.DDNSRecordTarget, name, recordType string) bool {
+// collectOwnedDDNSNames returns the canonical names of the selected targets
+// that DDNS may complete during save: names where every A/AAAA record the
+// provider reports is part of the selection. A name that still has an
+// unselected A/AAAA record is left out, so its unselected records are never
+// adopted, replaced or deleted.
+func collectOwnedDDNSNames(targets []model.DDNSRecordTarget, records []Record) []string {
+	selected := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
-		if strings.EqualFold(t.Name, name) && strings.EqualFold(t.Type, recordType) {
+		selected[t.ID] = struct{}{}
+	}
+
+	shared := map[string]struct{}{}
+	for _, record := range records {
+		recordType := strings.ToUpper(record.Type)
+		if recordType != "A" && recordType != "AAAA" {
+			continue
+		}
+		if _, ok := selected[record.ID]; !ok {
+			shared[ToASCIIName(record.Name)] = struct{}{}
+		}
+	}
+
+	names := collectUniqueLowercaseNames(targets)
+	owned := names[:0]
+	for _, name := range names {
+		if _, ok := shared[name]; ok {
+			continue
+		}
+		owned = append(owned, name)
+	}
+	return owned
+}
+
+// findTargetsForName returns a copy of the targets at name with recordType.
+func findTargetsForName(targets []model.DDNSRecordTarget, name, recordType string) []model.DDNSRecordTarget {
+	canonical := ToASCIIName(name)
+	var matched []model.DDNSRecordTarget
+	for _, t := range targets {
+		if ToASCIIName(t.Name) == canonical && strings.EqualFold(t.Type, recordType) {
+			matched = append(matched, t)
+		}
+	}
+	return matched
+}
+
+func containsTargetForName(targets []model.DDNSRecordTarget, name, recordType string) bool {
+	canonical := ToASCIIName(name)
+	for _, t := range targets {
+		if ToASCIIName(t.Name) == canonical && strings.EqualFold(t.Type, recordType) {
 			return true
 		}
 	}

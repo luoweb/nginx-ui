@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/0xJacky/Nginx-UI/internal/cert"
+	"github.com/0xJacky/Nginx-UI/internal/testdb"
 	"github.com/0xJacky/Nginx-UI/internal/validation"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/query"
@@ -31,7 +32,7 @@ func setupSelfSignedAPITest(t *testing.T) *gorm.DB {
 	gin.SetMode(gin.TestMode)
 	selfSignedValidationOnce.Do(validation.Init)
 
-	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(testdb.DSN(t)), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}
@@ -161,6 +162,7 @@ func TestCleanupSelfSignedCertFilesRemovesManagedDirectory(t *testing.T) {
 	}
 
 	cleanupSelfSignedCertFiles(&model.Cert{
+		Model:                 model.Model{ID: 1},
 		AutoCert:              model.AutoCertSelfSigned,
 		SSLCertificatePath:    certPath,
 		SSLCertificateKeyPath: keyPath,
@@ -196,5 +198,12 @@ func TestGenerateSelfSignedCertRejectsEmptyName(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(rec.Body.String()), "name") {
 		t.Fatalf("response body %q did not mention the missing name field", rec.Body.String())
+	}
+}
+
+func TestSelfSignedSlugStaysWithinFileNameLimit(t *testing.T) {
+	got := selfSignedSlug(strings.Repeat("a", 300) + ".example.com")
+	if len(got) != maxSelfSignedSlugLength || strings.Trim(got, "a") != "" {
+		t.Fatalf("selfSignedSlug() = %q (%d bytes), want %d bytes", got, len(got), maxSelfSignedSlugLength)
 	}
 }

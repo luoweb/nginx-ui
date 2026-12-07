@@ -4,14 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/md5"
-	"fmt"
 	"io"
-	"runtime"
 	"strconv"
 	"sync"
 	"time"
 	"unsafe"
+
+	"github.com/0xJacky/Nginx-UI/internal/cgroup"
 )
 
 // Parser provides high-performance log parsing with zero-copy optimizations
@@ -20,7 +19,6 @@ type Parser struct {
 	uaParser   UserAgentParser
 	geoService GeoIPService
 	pool       *sync.Pool
-	detector   *FormatDetector
 	stats      *ParseStats
 	mu         sync.RWMutex
 }
@@ -42,6 +40,12 @@ type parseBuffer struct {
 	fields    [][]byte
 	entry     *AccessLogEntry
 	lineBytes []byte
+
+	// Timestamp memoization: nginx timestamps have 1-second granularity, so
+	// consecutive lines usually carry an identical time string. Caching the
+	// last parsed value skips the relatively expensive time.Parse call.
+	lastTimeStr  string
+	lastTimeUnix int64
 }
 
 // NewParser creates a new high-performance parser
@@ -54,7 +58,6 @@ func NewParser(config *Config, uaParser UserAgentParser, geoService GeoIPService
 		config:     config,
 		uaParser:   uaParser,
 		geoService: geoService,
-		detector:   NewFormatDetector(),
 		stats:      &ParseStats{},
 		pool: &sync.Pool{
 			New: func() interface{} {
@@ -95,14 +98,11 @@ func (p *Parser) ParseLine(line string) (*AccessLogEntry, error) {
 		// In non-strict mode, create a minimal entry with raw line
 		buf.entry.Raw = line
 		buf.entry.Timestamp = time.Now().Unix()
-		buf.entry.ID = p.generateEntryID(line)
 		// Create a copy to avoid sharing the pooled object
 		entryCopy := *buf.entry
 		return &entryCopy, nil
 	}
 
-	// Generate unique ID for the entry
-	buf.entry.ID = p.generateEntryID(line)
 	buf.entry.Raw = line
 
 	// Create a copy of the entry to avoid sharing the pooled object
@@ -229,7 +229,9 @@ func (p *Parser) parseLinesSingleThreaded(ctx context.Context, lines []string, s
 func (p *Parser) parseLinesParallel(ctx context.Context, lines []string, startTime time.Time) *ParseResult {
 	numWorkers := p.config.WorkerCount
 	if numWorkers <= 0 {
-		numWorkers = runtime.NumCPU()
+		// cgroup.AvailableCPUs rather than runtime.NumCPU: the affinity mask
+		// reports every host CPU inside a cgroup-limited container.
+		numWorkers = cgroup.AvailableCPUs()
 	}
 
 	if numWorkers > len(lines)/10 {
@@ -338,13 +340,13 @@ func (p *Parser) parseLineOptimized(line []byte, buf *parseBuffer) error {
 
 	// Skip remote user fields (- -)
 	pos = p.skipSpaces(line, pos)
-	pos = p.skipField(line, pos) // remote user
-	pos = p.skipSpaces(line, pos)
 	pos = p.skipField(line, pos) // remote logname
+	pos = p.skipSpaces(line, pos)
+	pos = p.skipRemoteUser(line, pos)
 
 	// Parse timestamp
 	pos = p.skipSpaces(line, pos)
-	pos = p.parseTimestamp(line, pos, buf.entry)
+	pos = p.parseTimestamp(line, pos, buf)
 	if pos >= length {
 		return ErrUnsupportedLogFormat
 	}
@@ -413,6 +415,10 @@ func (p *Parser) parseIP(line []byte, pos int, entry *AccessLogEntry) int {
 			if location, err := p.geoService.Search(entry.IP); err == nil && location != nil {
 				entry.Province = location.Province
 				entry.City = location.City
+				entry.C1 = location.C1
+				entry.C2 = location.C2
+				entry.C3 = location.C3
+				entry.C4 = location.C4
 				// Use the specific RegionCode (e.g., province code 'CA') if available,
 				// otherwise, fall back to the CountryCode (e.g., 'US').
 				if location.RegionCode != "" {
@@ -426,7 +432,17 @@ func (p *Parser) parseIP(line []byte, pos int, entry *AccessLogEntry) int {
 	return pos
 }
 
-func (p *Parser) parseTimestamp(line []byte, pos int, entry *AccessLogEntry) int {
+// fallbackTimeFormats are tried when the configured layout fails to parse.
+var fallbackTimeFormats = []string{
+	"02/Jan/2006:15:04:05 -0700", // Standard nginx format
+	"2006-01-02T15:04:05-07:00",  // ISO 8601 format
+	"2006-01-02 15:04:05",        // Simple datetime format
+	"02/Jan/2006:15:04:05",       // Without timezone
+}
+
+func (p *Parser) parseTimestamp(line []byte, pos int, buf *parseBuffer) int {
+	entry := buf.entry
+
 	if pos >= len(line) || line[pos] != '[' {
 		return pos
 	}
@@ -440,33 +456,31 @@ func (p *Parser) parseTimestamp(line []byte, pos int, entry *AccessLogEntry) int
 	if pos > start {
 		timeStr := bytesToString(line[start:pos])
 
-		// Debug: log the timestamp string we're trying to parse
-		// fmt.Printf("DEBUG: Parsing timestamp string: '%s'\n", timeStr)
-
-		if t, err := time.Parse(p.config.TimeLayout, timeStr); err == nil {
-			entry.Timestamp = t.Unix()
-		} else {
-			// Try alternative common nginx timestamp formats if the default fails
-			formats := []string{
-				"02/Jan/2006:15:04:05 -0700", // Standard nginx format
-				"2006-01-02T15:04:05-07:00",  // ISO 8601 format
-				"2006-01-02 15:04:05",        // Simple datetime format
-				"02/Jan/2006:15:04:05",       // Without timezone
-			}
-
-			parsed := false
-			for _, format := range formats {
-				if t, err := time.Parse(format, timeStr); err == nil {
-					entry.Timestamp = t.Unix()
-					parsed = true
-					break
+		switch {
+		case timeStr == buf.lastTimeStr && buf.lastTimeStr != "":
+			// Same second as the previous line: reuse the cached value
+			entry.Timestamp = buf.lastTimeUnix
+		default:
+			if t, err := time.Parse(p.config.TimeLayout, timeStr); err == nil {
+				entry.Timestamp = t.Unix()
+			} else {
+				// Try alternative common nginx timestamp formats if the default fails
+				for _, format := range fallbackTimeFormats {
+					if format == p.config.TimeLayout {
+						continue // Already tried above
+					}
+					if t, err := time.Parse(format, timeStr); err == nil {
+						entry.Timestamp = t.Unix()
+						break
+					}
 				}
+				// If all parsing attempts fail, the timestamp stays 0
 			}
 
-			// If all parsing attempts fail, keep timestamp as 0
-			if !parsed {
-				// Debug: log parsing failure
-				// fmt.Printf("DEBUG: Failed to parse timestamp: '%s'\n", timeStr)
+			if entry.Timestamp != 0 {
+				// Copy the string: timeStr aliases the caller's line buffer
+				buf.lastTimeStr = string(line[start:pos])
+				buf.lastTimeUnix = entry.Timestamp
 			}
 		}
 	}
@@ -660,9 +674,17 @@ func (p *Parser) skipField(line []byte, pos int) int {
 	return pos
 }
 
-func (p *Parser) generateEntryID(line string) string {
-	hash := md5.Sum([]byte(line))
-	return fmt.Sprintf("%x", hash)[:16]
+// skipRemoteUser skips $remote_user. It comes from the client's Authorization
+// header, so it can hold spaces and brackets, but never ':' (the header splits
+// the user from the password there): the timestamp starts at the last '['
+// before the first ':'.
+func (p *Parser) skipRemoteUser(line []byte, pos int) int {
+	if i := bytes.IndexByte(line[pos:], ':'); i >= 0 {
+		if j := bytes.LastIndexByte(line[pos:pos+i], '['); j >= 0 {
+			return pos + j
+		}
+	}
+	return p.skipField(line, pos)
 }
 
 func (p *Parser) updateStats(result *ParseResult) {

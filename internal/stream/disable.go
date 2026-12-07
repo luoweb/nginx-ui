@@ -1,39 +1,56 @@
 package stream
 
 import (
+	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"runtime"
 	"sync"
 
 	"github.com/0xJacky/Nginx-UI/internal/nginx"
+	"github.com/0xJacky/Nginx-UI/internal/nodeauth"
 	"github.com/0xJacky/Nginx-UI/internal/notification"
 	"github.com/0xJacky/Nginx-UI/model"
-	"github.com/go-resty/resty/v2"
 	"github.com/uozi-tech/cosy/logger"
 )
 
 // Disable disables a site by removing the symlink in sites-enabled
-func Disable(name string) (err error) {
+func Disable(ctx context.Context, name string) (err error) {
 	enabledConfigFilePath, err := resolveEnabledSymlinkPath(name)
 	if err != nil {
 		return err
 	}
 
-	_, err = os.Stat(enabledConfigFilePath)
+	// Remote namespaces keep their deployment intent in the database because no
+	// local symlink is ever created for them.
+	if IsRemoteDeploy(name) {
+		if err = setRemoteEnabled(name, false); err != nil {
+			return
+		}
+
+		go syncDisable(ctx, name)
+
+		return
+	}
+
+	// Already disabled: keep the operation idempotent so cluster syncs can
+	// converge a node without reporting spurious failures.
+	enabledExists, err := nginx.Exists(enabledConfigFilePath)
+	if err != nil {
+		return err
+	}
+	if !enabledExists {
+		return
+	}
+
+	err = nginx.Remove(enabledConfigFilePath)
 	if err != nil {
 		return
 	}
 
-	err = os.Remove(enabledConfigFilePath)
-	if err != nil {
-		return
-	}
-
-	// delete auto cert record
-	certModel := model.Cert{Filename: name}
-	err = certModel.Remove()
+	// Keep the certificate records so the certificates stay reusable; only
+	// their renewal pauses until the configuration is enabled again.
+	err = model.PauseAutoCert(name)
 	if err != nil {
 		return
 	}
@@ -43,13 +60,13 @@ func Disable(name string) (err error) {
 		return res.GetError()
 	}
 
-	go syncDisable(name)
+	go syncDisable(ctx, name)
 
 	return
 }
 
-func syncDisable(name string) {
-	nodes := getSyncNodes(name)
+func syncDisable(ctx context.Context, name string) {
+	nodes := getSyncNodes(ctx, name)
 
 	wg := &sync.WaitGroup{}
 	wg.Add(len(nodes))
@@ -65,10 +82,9 @@ func syncDisable(name string) {
 			}()
 			defer wg.Done()
 
-			client := resty.New()
+			client := nodeauth.NewRestyClient(node)
 			client.SetBaseURL(node.URL)
 			resp, err := client.R().
-				SetHeader("X-Node-Secret", node.Token).
 				Post(fmt.Sprintf("/api/streams/%s/disable", name))
 			if err != nil {
 				notification.Error("Disable Remote Stream Error", err.Error(), nil)

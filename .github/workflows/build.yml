@@ -11,11 +11,15 @@ on:
       - "app/src/language/**/*.po"
       - "app/i18n.json"
       - "app/package.json"
+      - "package.json"
+      - "bun.lock"
       - "app/.env*"
       - "**/*.go"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/build*.yml"
+      - ".github/actions/**"
+      - ".github/scripts/**"
       - "resources/docker/**"
       - "resources/development/*"
       - "resources/demo/*"
@@ -25,13 +29,18 @@ on:
     types: [ opened, synchronize, reopened ]
     paths:
       - "**/*.js"
+      - "app/**/*.ts"
       - "**/*.vue"
       - "app/package.json"
+      - "package.json"
+      - "bun.lock"
       - "app/.env*"
       - "**/*.go"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/*.yml"
+      - ".github/actions/**"
+      - ".github/scripts/**"
       - "resources/docker/**"
       - "resources/development/*"
       - "resources/demo/*"
@@ -39,39 +48,55 @@ on:
     types:
       - published
 
+permissions:
+  contents: read
+
 jobs:
   build_app:
     runs-on: macos-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Set up nodejs
-        uses: actions/setup-node@v6
+        uses: actions/checkout@v7
         with:
-          node-version: current
+          persist-credentials: false
+
+      - name: Set up Go
+        if: github.event_name == 'release'
+        uses: actions/setup-go@v7
+        with:
+          go-version: ^1.27.4
+          cache: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Check bun.lock holds one @v-c/util
+        run: bash .github/scripts/check-single-v-c-util.sh bun.lock
 
       - name: Install dependencies
-        run: |
-          corepack enable
-          corepack prepare pnpm@latest --activate
-          pnpm install
+        run: bun ci
 
       - name: Check frontend code style
-        run: |
-          pnpm lint
+        run: bun run lint
 
       - name: Check frontend types
-        run: |
-          pnpm typecheck
+        run: bun run typecheck
+
+      - name: Run frontend unit tests
+        working-directory: app
+        run: bun run test
 
       - name: Build
         run: |
-          npx update-browserslist-db@latest
-          pnpm build
+          bunx update-browserslist-db@latest
+          bun run build
 
       - name: Archive app artifacts
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: app-dist
           path: |
@@ -80,19 +105,36 @@ jobs:
       - name: Prepare publish
         if: github.event_name == 'release'
         run: |
+          set -euo pipefail
           cp README*.md app/dist
-          find app/dist -printf '%P\n' | tar -C app/dist --no-recursion -zcvf app-dist.tar.gz -T -
+          tar -C app/dist -czf app-dist.tar.gz .
+          test -s app-dist.tar.gz
+          tar -tzf app-dist.tar.gz | grep -qx './index.html'
+          tar -tzf app-dist.tar.gz | grep -q '^./assets/'
+          tar -tzf app-dist.tar.gz | grep -qx './README.md'
+
+      - name: Sign publish archive
+        if: github.event_name == 'release'
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: env CGO_ENABLED=0 go run ./cmd/sign-release app-dist.tar.gz
 
       - name: Publish
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         if: github.event_name == 'release'
         with:
-          files: app-dist.tar.gz
+          files: |
+            app-dist.tar.gz
+            app-dist.tar.gz.minisig
 
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     needs: build_app
     strategy:
+      max-parallel: 3
       matrix:
         goos: [ linux, windows ]
         goarch: [ amd64, 386, arm64 ]
@@ -133,12 +175,14 @@ jobs:
       GOARM: ${{ matrix.goarm }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
-          go-version: ^1.26.2
+          go-version: ^1.27.4
           cache: false
 
       - name: Setup environment
@@ -158,7 +202,8 @@ jobs:
           echo "BINARY_NAME=$_BINARY" >> $GITHUB_ENV
 
       - name: Setup Go modules cache
-        uses: actions/cache@v5
+        if: github.event_name != 'release' # ISSUE-705: release builds must not restore a shared, poisonable cache
+        uses: actions/cache@v6
         with:
           path: |
             ~/go/pkg/mod
@@ -167,7 +212,8 @@ jobs:
             go-${{ runner.os }}-${{ runner.arch }}-mod-
 
       - name: Setup Go build cache
-        uses: actions/cache@v5
+        if: github.event_name != 'release' # ISSUE-705: release builds must not restore a shared, poisonable cache
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/go-build
@@ -175,8 +221,11 @@ jobs:
           restore-keys: |
               go-${{ runner.os }}-${{ runner.arch }}-${{ env.CACHE_NAME }}-
 
+      - name: Download Go modules
+        run: bash .github/scripts/retry.sh -- go mod download
+
       - name: Download app artifacts
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: app-dist
           path: frontend-dist
@@ -199,18 +248,49 @@ jobs:
           GOARCH: amd64
         run: go generate cmd/version/generate.go
 
+      # The toolchain comes from a GitHub release asset that intermittently
+      # answers 5xx; retry the whole action twice with a growing pause.
       - name: Install musl cross compiler
         if: env.GOOS == 'linux'
-        uses: nginxui/musl-cross-compilers@v1
+        uses: nginxui/musl-cross-compilers@57f4de0b40cd0b53b1dc02fb8b317d87f78f3483 # v1
         id: musl
+        continue-on-error: true
+        with:
+          target: ${{ env.ARCH_NAME }}-linux-musl${{ env.ABI }}
+          variant: ${{ env.GOARCH == 'loong64' && 'userdocs/qbt-musl-cross-make' || 'richfelker/musl-cross-make' }}
+
+      - name: Wait before retrying musl cross compiler
+        if: env.GOOS == 'linux' && steps.musl.outcome == 'failure'
+        run: sleep 30
+
+      - name: Install musl cross compiler (retry 1)
+        if: env.GOOS == 'linux' && steps.musl.outcome == 'failure'
+        uses: nginxui/musl-cross-compilers@57f4de0b40cd0b53b1dc02fb8b317d87f78f3483 # v1
+        id: musl_retry1
+        continue-on-error: true
+        with:
+          target: ${{ env.ARCH_NAME }}-linux-musl${{ env.ABI }}
+          variant: ${{ env.GOARCH == 'loong64' && 'userdocs/qbt-musl-cross-make' || 'richfelker/musl-cross-make' }}
+
+      - name: Wait before retrying musl cross compiler again
+        if: env.GOOS == 'linux' && steps.musl_retry1.outcome == 'failure'
+        run: sleep 90
+
+      - name: Install musl cross compiler (retry 2)
+        if: env.GOOS == 'linux' && steps.musl_retry1.outcome == 'failure'
+        uses: nginxui/musl-cross-compilers@57f4de0b40cd0b53b1dc02fb8b317d87f78f3483 # v1
+        id: musl_retry2
         with:
           target: ${{ env.ARCH_NAME }}-linux-musl${{ env.ABI }}
           variant: ${{ env.GOARCH == 'loong64' && 'userdocs/qbt-musl-cross-make' || 'richfelker/musl-cross-make' }}
 
       - name: Post install musl cross compiler
         if: env.GOOS == 'linux'
+        env:
+          MUSL_PATH: ${{ steps.musl.outputs.path || steps.musl_retry1.outputs.path || steps.musl_retry2.outputs.path }}
         run: |
-          echo "PATH=${{ steps.musl.outputs.path }}:$PATH" >> $GITHUB_ENV
+          test -n "$MUSL_PATH"
+          echo "PATH=$MUSL_PATH:$PATH" >> $GITHUB_ENV
           echo "CC=${{ env.ARCH_NAME }}-linux-musl${{ env.ABI }}-gcc" >> $GITHUB_ENV
           echo "CXX=${{ env.ARCH_NAME }}-linux-musl${{ env.ABI }}-g++" >> $GITHUB_ENV
           echo "LD_FLAGS=-w --extldflags '-static'" >> $GITHUB_ENV
@@ -255,7 +335,7 @@ jobs:
           go build -trimpath -tags=jsoniter -ldflags "$LD_FLAGS -X 'github.com/0xJacky/Nginx-UI/settings.buildTime=$(date +%s)'" -o dist/$BINARY_NAME -v main.go
 
       - name: Archive backend artifacts
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ${{ env.ARTIFACT }}
           path: dist/${{ env.BINARY_NAME }}
@@ -274,15 +354,29 @@ jobs:
             openssl dgst -sha512 ${{ env.DIST }}.zip | sed 's/([^)]*)//g' | awk '{print $NF}' >> ${{ env.DIST }}.zip.digest
           fi
 
+      - name: Sign publish archives
+        if: github.event_name == 'release' || (github.event_name != 'pull_request' && github.ref == 'refs/heads/dev')
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          archives=("${{ env.DIST }}.tar.gz")
+          if [[ "$GOOS" == "windows" ]]; then
+            archives+=("${{ env.DIST }}.zip")
+          fi
+          env GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" CGO_ENABLED=0 go run ./cmd/sign-release "${archives[@]}"
+
       - name: Publish
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         if: github.event_name == 'release'
         with:
           files: |
             ${{ env.DIST }}.tar.gz
             ${{ env.DIST }}.tar.gz.digest
+            ${{ env.DIST }}.tar.gz.minisig
             ${{ env.GOOS == 'windows' && format('{0}.zip', env.DIST) || '' }}
             ${{ env.GOOS == 'windows' && format('{0}.zip.digest', env.DIST) || '' }}
+            ${{ env.GOOS == 'windows' && format('{0}.zip.minisig', env.DIST) || '' }}
 
       # - name: Upload to R2 using S3 API
       #   if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
@@ -301,19 +395,23 @@ jobs:
 
   build_termux:
     runs-on: ubuntu-latest
-    needs: build_app
+    permissions:
+      contents: write
+    needs: [build_app, build]
     env:
       CGO_ENABLED: 1
       GOOS: android
       GOARCH: arm64
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
-          go-version: ^1.26.2
+          go-version: ^1.27.4
           cache: false
 
       - name: Setup environment
@@ -329,7 +427,8 @@ jobs:
           echo "BINARY_NAME=$_BINARY" >> $GITHUB_ENV
 
       - name: Setup Go modules cache
-        uses: actions/cache@v5
+        if: github.event_name != 'release' # ISSUE-705: release builds must not restore a shared, poisonable cache
+        uses: actions/cache@v6
         with:
           path: |
             ~/go/pkg/mod
@@ -338,7 +437,8 @@ jobs:
             go-${{ runner.os }}-${{ runner.arch }}-mod-
 
       - name: Setup Go build cache
-        uses: actions/cache@v5
+        if: github.event_name != 'release' # ISSUE-705: release builds must not restore a shared, poisonable cache
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/go-build
@@ -346,8 +446,11 @@ jobs:
           restore-keys: |
               go-${{ runner.os }}-${{ runner.arch }}-${{ env.CACHE_NAME }}-
 
+      - name: Download Go modules
+        run: bash .github/scripts/retry.sh -- go mod download
+
       - name: Download app artifacts
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: app-dist
           path: frontend-dist
@@ -372,7 +475,7 @@ jobs:
 
       - name: Set up Android NDK
         id: ndk
-        uses: nttld/setup-ndk@v1
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         with:
           ndk-version: r27c
 
@@ -399,7 +502,7 @@ jobs:
           go build -trimpath -tags=jsoniter -ldflags "$LD_FLAGS -X 'github.com/0xJacky/Nginx-UI/settings.buildTime=$(date +%s)'" -o dist/$BINARY_NAME -v main.go
 
       - name: Archive backend artifacts
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ${{ env.ARTIFACT }}
           path: dist/${{ env.BINARY_NAME }}
@@ -410,13 +513,21 @@ jobs:
           find dist -printf '%P\n' | tar -C dist --no-recursion -zcvf ${{ env.DIST }}.tar.gz -T -
           openssl dgst -sha512 ${{ env.DIST }}.tar.gz | sed 's/([^)]*)//g' | awk '{print $NF}' >> ${{ env.DIST }}.tar.gz.digest
 
+      - name: Sign publish archive
+        if: github.event_name == 'release' || (github.event_name != 'pull_request' && github.ref == 'refs/heads/dev')
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: env GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" CGO_ENABLED=0 go run ./cmd/sign-release "${{ env.DIST }}.tar.gz"
+
       - name: Publish
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         if: github.event_name == 'release'
         with:
           files: |
             ${{ env.DIST }}.tar.gz
             ${{ env.DIST }}.tar.gz.digest
+            ${{ env.DIST }}.tar.gz.minisig
 
       # - name: Upload to R2 using S3 API
       #   if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
@@ -435,7 +546,9 @@ jobs:
 
   build_macos_native:
     runs-on: macos-latest
-    needs: build_app
+    permissions:
+      contents: write
+    needs: [build_app, build]
     strategy:
       matrix:
         goarch: [amd64, arm64]
@@ -445,12 +558,14 @@ jobs:
       GOARCH: ${{ matrix.goarch }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
-          go-version: ^1.26.2
+          go-version: ^1.27.4
           cache: false
 
       - name: Setup environment
@@ -466,7 +581,8 @@ jobs:
           echo "BINARY_NAME=$_BINARY" >> $GITHUB_ENV
 
       - name: Setup Go build cache
-        uses: actions/cache@v5
+        if: github.event_name != 'release' # ISSUE-705: release builds must not restore a shared, poisonable cache
+        uses: actions/cache@v6
         with:
           path: |
             ~/go/pkg/mod
@@ -475,8 +591,11 @@ jobs:
           restore-keys: |
             go-${{ runner.os }}-${{ runner.arch }}-${{ env.CACHE_NAME }}-
 
+      - name: Download Go modules
+        run: bash .github/scripts/retry.sh -- go mod download
+
       - name: Download app artifacts
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/download-artifact-retry
         with:
           name: app-dist
           path: frontend-dist
@@ -502,7 +621,7 @@ jobs:
           go build -trimpath -tags=jsoniter -ldflags "-w -X 'github.com/0xJacky/Nginx-UI/settings.buildTime=$(date +%s)'" -o dist/$BINARY_NAME -v main.go
 
       - name: Archive backend artifacts
-        uses: actions/upload-artifact@v7
+        uses: ./.github/actions/upload-artifact-retry
         with:
           name: ${{ env.ARTIFACT }}
           path: dist/${{ env.BINARY_NAME }}
@@ -514,13 +633,21 @@ jobs:
           cd ..
           openssl dgst -sha512 ${{ env.DIST }}.tar.gz | sed 's/([^)]*)//g' | awk '{print $NF}' >> ${{ env.DIST }}.tar.gz.digest
 
+      - name: Sign publish archive
+        if: github.event_name == 'release' || (github.event_name != 'pull_request' && github.ref == 'refs/heads/dev')
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: env GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" CGO_ENABLED=0 go run ./cmd/sign-release "${{ env.DIST }}.tar.gz"
+
       - name: Publish
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         if: github.event_name == 'release'
         with:
           files: |
             ${{ env.DIST }}.tar.gz
             ${{ env.DIST }}.tar.gz.digest
+            ${{ env.DIST }}.tar.gz.minisig
 
       # - name: Upload to R2 using S3 API
       #   if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
@@ -542,14 +669,16 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build, build_macos_native]
     env:
-      PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6,linux/arm/v5,linux/riscv64
+      PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6,linux/riscv64
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Docker meta
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: |
             luoweb/nginx-ui
@@ -562,24 +691,37 @@ jobs:
             type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
 
       - name: Download artifacts
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/download-artifact-retry
         with:
           path: ./dist
 
       - name: Prepare Artifacts
         run: chmod +x ./dist/nginx-ui-*/nginx-ui*
 
+      # The image bundles the newest official DNS-01 plugin release this build
+      # can run, resolved from the catalog by the binary just built, so the
+      # Dockerfile never pins a plugin version or checksum.
+      - name: Fetch bundled plugins
+        run: |
+          config_dir="$(mktemp -d)"
+          touch "$config_dir/app.ini"
+          for platform in linux-amd64 linux-arm64 linux-arm linux-riscv64; do
+            ./dist/nginx-ui-linux-amd64/nginx-ui --config "$config_dir/app.ini" \
+              plugin fetch com.nginxui.dns01 --platform "$platform" --out "./dist/plugins/$platform"
+          done
+          ls -lR ./dist/plugins
+
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
         with:
           platforms: arm,arm64,riscv64
 
       - name: Set up Docker Buildx
         id: buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to DockerHub
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USER }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -590,7 +732,7 @@ jobs:
           cp -rp ./resources ./dist
 
       - name: Build and push
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: ./dist
           file: ./dist/Dockerfile
@@ -600,17 +742,20 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
       - name: Prepare Demo Dockerfile
+        if: github.ref == 'refs/heads/dev'
         run: |
           cp ./demo.Dockerfile ./dist
           cp -rp ./resources ./dist
 
       - name: Build and push demo
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         if: github.ref == 'refs/heads/dev'
         with:
           context: ./dist
           file: ./dist/demo.Dockerfile
-          platforms: ${{ env.PLATFORMS }}
+          # The public demo runs on an arm64 host that pulls :latest on a timer;
+          # amd64 is kept for running the demo image locally.
+          platforms: linux/amd64,linux/arm64
           push: 'true'
           tags: |
             luoweb/nginx-ui-demo:latest
@@ -621,7 +766,9 @@ jobs:
     if: github.event_name == 'release'
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Get release info
         id: release
@@ -659,114 +806,93 @@ jobs:
           echo "linux_intel_sha256=$LINUX_INTEL_SHA256" >> $GITHUB_OUTPUT
           echo "linux_arm_sha256=$LINUX_ARM_SHA256" >> $GITHUB_OUTPUT
 
-      - name: Generate Homebrew Formula
-        id: formula
-        run: |
-          VERSION="${{ steps.release.outputs.version }}"
-
-          cat > nginx-ui.rb << 'EOF'
-          class NginxUi < Formula
-            desc     "Yet another Nginx Web UI"
-            homepage "https://github.com/0xJacky/nginx-ui"
-            version  "${{ steps.release.outputs.version }}"
-            license  "AGPL-3.0"
-
-            on_macos do
-              on_intel do
-                url     "https://github.com/0xJacky/nginx-ui/releases/download/v#{version}/nginx-ui-macos-64.tar.gz"
-                sha256  "${{ steps.checksums.outputs.macos_intel_sha256 }}"
-              end
-              on_arm do
-                url     "https://github.com/0xJacky/nginx-ui/releases/download/v#{version}/nginx-ui-macos-arm64-v8a.tar.gz"
-                sha256  "${{ steps.checksums.outputs.macos_arm_sha256 }}"
-              end
-            end
-
-            on_linux do
-              on_intel do
-                url     "https://github.com/0xJacky/nginx-ui/releases/download/v#{version}/nginx-ui-linux-64.tar.gz"
-                sha256  "${{ steps.checksums.outputs.linux_intel_sha256 }}"
-              end
-              on_arm do
-                url     "https://github.com/0xJacky/nginx-ui/releases/download/v#{version}/nginx-ui-linux-arm64-v8a.tar.gz"
-                sha256  "${{ steps.checksums.outputs.linux_arm_sha256 }}"
-              end
-            end
-
-            def install
-              bin.install "nginx-ui"
-
-              # Create configuration directory
-              (etc/"nginx-ui").mkpath
-
-              # Create default configuration file if it doesn't exist
-              config_file = etc/"nginx-ui/app.ini"
-              unless config_file.exist?
-                config_file.write <<~EOS
-                  [app]
-                  PageSize = 10
-
-                  [server]
-                  Host = 0.0.0.0
-                  Port = 9000
-                  RunMode = release
-
-                  [cert]
-                  HTTPChallengePort = 9180
-
-                  [terminal]
-                  StartCmd = login
-                EOS
-              end
-
-              # Create data directory
-              (var/"nginx-ui").mkpath
-            end
-
-            def post_install
-              # Ensure correct permissions
-              (var/"nginx-ui").chmod 0755
-            end
-
-            service do
-              run [opt_bin/"nginx-ui", "serve", "--config", etc/"nginx-ui/app.ini"]
-              keep_alive true
-              working_dir var/"nginx-ui"
-              log_path var/"log/nginx-ui.log"
-              error_log_path var/"log/nginx-ui.err.log"
-            end
-
-            test do
-              assert_match version.to_s, shell_output("#{bin}/nginx-ui --version")
-            end
-          end
-          EOF
-
-          echo "Generated Homebrew Formula:"
-          cat nginx-ui.rb
-
       - name: Checkout homebrew-tools repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: 0xJacky/homebrew-tools
           path: homebrew-tools
           token: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
+          persist-credentials: false
 
       - name: Update Formula file
+        env:
+          REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ steps.release.outputs.tag_name }}
+          MACOS_INTEL_SHA256: ${{ steps.checksums.outputs.macos_intel_sha256 }}
+          MACOS_ARM_SHA256: ${{ steps.checksums.outputs.macos_arm_sha256 }}
+          LINUX_INTEL_SHA256: ${{ steps.checksums.outputs.linux_intel_sha256 }}
+          LINUX_ARM_SHA256: ${{ steps.checksums.outputs.linux_arm_sha256 }}
         run: |
-          # Copy the generated formula to the correct location
-          mkdir -p homebrew-tools/Formula/
-          cp nginx-ui.rb homebrew-tools/Formula/nginx-ui.rb
+          # Only the download URLs and checksums are rewritten here. The formula
+          # body is owned by the tap, so fixes landed there (for example when
+          # Homebrew deprecates a formula DSL method) survive the next release.
+          python3 - << 'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          formula = pathlib.Path("homebrew-tools/Formula/nginx-ui.rb")
+          if not formula.exists():
+              sys.exit(f"{formula} is missing: add the formula to the tap first")
+
+          repository = os.environ["REPOSITORY"]
+          tag_name = os.environ["TAG_NAME"]
+          assets = {
+              "nginx-ui-macos-64.tar.gz": os.environ["MACOS_INTEL_SHA256"],
+              "nginx-ui-macos-arm64-v8a.tar.gz": os.environ["MACOS_ARM_SHA256"],
+              "nginx-ui-linux-64.tar.gz": os.environ["LINUX_INTEL_SHA256"],
+              "nginx-ui-linux-arm64-v8a.tar.gz": os.environ["LINUX_ARM_SHA256"],
+          }
+
+          content = formula.read_text()
+          for asset, sha256 in assets.items():
+              pattern = re.compile(
+                  r'(url\s+"https://github\.com/'
+                  + re.escape(repository)
+                  + r'/releases/download/)[^/"]+(/'
+                  + re.escape(asset)
+                  + r'"\s*\n\s*sha256\s+")[0-9a-f]{64}(")'
+              )
+              content, replaced = pattern.subn(
+                  lambda match: match[1] + tag_name + match[2] + sha256 + match[3],
+                  content,
+              )
+              if replaced != 1:
+                  sys.exit(f"expected 1 url/sha256 pair for {asset}, found {replaced}")
+
+          # The release PR is merged without `brew pr-pull`, so a bottle block
+          # would keep pointing at an older version's bottle and break
+          # `brew install` with "Unexpected bottle contents". The formula only
+          # installs the prebuilt release binary, so it ships without bottles.
+          content = re.sub(
+              r"^  bottle do\n.*?^  end\n\n?", "", content, flags=re.S | re.M
+          )
+
+          formula.write_text(content)
+          PY
+
+          echo "Updated Homebrew Formula:"
+          cat homebrew-tools/Formula/nginx-ui.rb
+
+      # Leave `token` unset: setup-homebrew writes it as a global git
+      # extraheader for the rest of the job, and create-pull-request then adds
+      # its own, so the tap push fails with a duplicate Authorization header.
+      # `brew style` only needs `brew-gh-api-token`, which defaults to
+      # github.token.
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@1e34f2e2acaa766b7efacb8c26352e6abbb023f9 # 2026.09.13.1
 
       - name: Verify Formula
         run: |
-          cd homebrew-tools
-          # Basic syntax check
-          ruby -c Formula/nginx-ui.rb
-          echo "Formula syntax is valid"
+          ruby -c homebrew-tools/Formula/nginx-ui.rb
+          # The tap runs `brew style` on the pull request, so run it here too:
+          # a deprecated formula DSL fails the release job instead of the tap.
+          brew style homebrew-tools/Formula/nginx-ui.rb
 
       - name: Create Pull Request to homebrew-tools
-        uses: peter-evans/create-pull-request@v8
+        id: homebrew-pr
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
         with:
           token: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
           path: homebrew-tools
@@ -795,18 +921,71 @@ jobs:
           add-paths: |
             Formula/nginx-ui.rb
 
+      - name: Close superseded Homebrew pull requests
+        if: ${{ steps.homebrew-pr.outputs.pull-request-number }}
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t nginx_ui_pull_requests < <(
+            gh pr list \
+              --repo 0xJacky/homebrew-tools \
+              --state open \
+              --limit 100 \
+              --json number,headRefName,baseRefName \
+              --jq '.[]
+                | select(.baseRefName == "main")
+                | select(.headRefName | startswith("update-nginx-ui-"))
+                | [(.headRefName | sub("^update-nginx-ui-"; "")), (.number | tostring)]
+                | @tsv'
+          )
+
+          if (( ${#nginx_ui_pull_requests[@]} <= 1 )); then
+            exit 0
+          fi
+
+          keeper="$(printf '%s\n' "${nginx_ui_pull_requests[@]}" | sort -t $'\t' -k1,1V -k2,2n | tail -n 1)"
+          keeper_number="${keeper##*$'\t'}"
+
+          for pull_request in "${nginx_ui_pull_requests[@]}"; do
+            pull_request_number="${pull_request##*$'\t'}"
+            if [[ "$pull_request_number" == "$keeper_number" ]]; then
+              continue
+            fi
+
+            gh pr close "$pull_request_number" \
+              --repo 0xJacky/homebrew-tools \
+              --comment "Superseded by #${keeper_number}."
+          done
+
   publish-winget:
     runs-on: windows-latest
     needs: [build, build_macos_native]
     if: github.event_name == 'release'
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # komac syncs the fork through GitHub's compare API, which gives up with
+      # "diff is taking too long" once the fork falls far behind upstream.
+      # Fast-forwarding the ref first keeps that diff empty; force=false makes
+      # this fail instead of discarding commits if the fork ever diverges.
+      - name: Fast-forward the WinGet fork
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
+        run: |
+          upstream=$(gh api repos/microsoft/winget-pkgs/commits/master --jq .sha)
+          gh api -X PATCH repos/0xJacky/winget-pkgs/git/refs/heads/master \
+            -f sha="$upstream" -F force=false --jq '.object.sha'
 
       - name: Publish to WinGet
-        uses: vedantmgoyal9/winget-releaser@v2
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
           identifier: 0xJacky.nginx-ui
-          max-versions-to-keep: 5
+          max-versions-to-keep: 0
           token: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
           installers-regex: 'nginx-ui-windows.*\.zip$'

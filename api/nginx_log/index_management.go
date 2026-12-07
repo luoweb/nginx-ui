@@ -25,11 +25,11 @@ var (
 func acquireRebuildLock(logGroupPath string) *sync.Mutex {
 	rebuildLocksLock.Lock()
 	defer rebuildLocksLock.Unlock()
-	
+
 	if lock, exists := rebuildLocks[logGroupPath]; exists {
 		return lock
 	}
-	
+
 	lock := &sync.Mutex{}
 	rebuildLocks[logGroupPath] = lock
 	return lock
@@ -46,7 +46,7 @@ func releaseRebuildLock(logGroupPath string) {
 func isRebuildInProgress(logGroupPath string) bool {
 	rebuildLocksLock.RLock()
 	defer rebuildLocksLock.RUnlock()
-	
+
 	if lock, exists := rebuildLocks[logGroupPath]; exists {
 		// Try to acquire the lock with a short timeout
 		// If we can't acquire it, it means rebuild is in progress
@@ -141,7 +141,7 @@ func performAsyncRebuild(modernIndexer interface{}, path string) {
 	// Handle index cleanup based on rebuild scope
 	if path != "" {
 		// For single file rebuild, only delete indexes for that log group
-		if err := modernIndexer.(*indexer.ParallelIndexer).DeleteIndexByLogGroup(path, logFileManager); err != nil {
+		if err := modernIndexer.(indexer.LogIndexer).DeleteIndexByLogGroup(path, logFileManager); err != nil {
 			logger.Errorf("Failed to delete existing indexes for log group %s: %v", path, err)
 			return
 		}
@@ -276,67 +276,48 @@ func rebuildSingleFile(modernIndexer interface{}, path string, logFileManager in
 			releaseRebuildLock(path)
 		}()
 	}
-	// For a single file, we need to check its type first
-	allLogsForTypeCheck := nginx_log.GetAllLogsWithIndexGrouped()
-	var targetLog *nginx_log.NginxLogWithIndex
-	for _, log := range allLogsForTypeCheck {
-		if log.Path == path {
-			targetLog = log
-			break
-		}
-	}
-
 	var minTime, maxTime *time.Time
 
-	if targetLog != nil && targetLog.Type == "error" {
-		logger.Infof("Skipping index rebuild for error log as requested: %s", path)
-		if logFileManager != nil {
-			if err := logFileManager.(indexer.MetadataManager).SaveIndexMetadata(path, 0, time.Now(), 0, nil, nil); err != nil {
-				logger.Warnf("Could not reset metadata for skipped error log %s: %v", path, err)
-			}
+	logger.Infof("Starting modern index rebuild for file: %s", path)
+
+	// NOTE: We intentionally do NOT delete existing index metadata here
+	// This allows incremental indexing to work properly with rotated logs
+	// The IndexLogGroupWithProgress method will handle updating existing records
+
+	startTime := time.Now()
+
+	docsCountMap, docMinTime, docMaxTime, err := modernIndexer.(indexer.LogIndexer).IndexLogGroupWithProgress(path, progressConfig)
+
+	if err != nil {
+		logger.Errorf("Failed to index modern index for file group %s: %v", path, err)
+		return nil, nil
+	}
+
+	minTime, maxTime = docMinTime, docMaxTime
+
+	duration := time.Since(startTime)
+	var totalDocsIndexed uint64
+	if logFileManager != nil {
+		// Calculate total document count
+		for _, docCount := range docsCountMap {
+			totalDocsIndexed += docCount
 		}
-	} else {
-		logger.Infof("Starting modern index rebuild for file: %s", path)
 
-		// NOTE: We intentionally do NOT delete existing index metadata here
-		// This allows incremental indexing to work properly with rotated logs
-		// The IndexLogGroupWithProgress method will handle updating existing records
-
-		startTime := time.Now()
-
-		docsCountMap, docMinTime, docMaxTime, err := modernIndexer.(*indexer.ParallelIndexer).IndexLogGroupWithProgress(path, progressConfig)
-
-		if err != nil {
-			logger.Errorf("Failed to index modern index for file group %s: %v", path, err)
-			return nil, nil
+		// Save metadata for the base log path with total count
+		if err := logFileManager.(indexer.MetadataManager).SaveIndexMetadata(path, totalDocsIndexed, startTime, duration, minTime, maxTime); err != nil {
+			logger.Errorf("Failed to save index metadata for %s: %v", path, err)
 		}
 
-		minTime, maxTime = docMinTime, docMaxTime
-
-		duration := time.Since(startTime)
-		var totalDocsIndexed uint64
-		if logFileManager != nil {
-			// Calculate total document count
-			for _, docCount := range docsCountMap {
-				totalDocsIndexed += docCount
-			}
-			
-			// Save metadata for the base log path with total count
-			if err := logFileManager.(indexer.MetadataManager).SaveIndexMetadata(path, totalDocsIndexed, startTime, duration, minTime, maxTime); err != nil {
-				logger.Errorf("Failed to save index metadata for %s: %v", path, err)
-			}
-			
-			// Also save individual file metadata if needed
-			for filePath, docCount := range docsCountMap {
-				if filePath != path { // Don't duplicate the base path
-					if err := logFileManager.(indexer.MetadataManager).SaveIndexMetadata(filePath, docCount, startTime, duration, minTime, maxTime); err != nil {
-						logger.Errorf("Failed to save index metadata for %s: %v", filePath, err)
-					}
+		// Also save individual file metadata if needed
+		for filePath, docCount := range docsCountMap {
+			if filePath != path { // Don't duplicate the base path
+				if err := logFileManager.(indexer.MetadataManager).SaveIndexMetadata(filePath, docCount, startTime, duration, minTime, maxTime); err != nil {
+					logger.Errorf("Failed to save index metadata for %s: %v", filePath, err)
 				}
 			}
 		}
-		logger.Infof("Successfully completed modern rebuild for file group: %s, Documents: %d", path, totalDocsIndexed)
 	}
+	logger.Infof("Successfully completed modern rebuild for file group: %s, Documents: %d", path, totalDocsIndexed)
 
 	if err := modernIndexer.(indexer.FlushableIndexer).FlushAll(); err != nil {
 		logger.Errorf("Failed to flush all indexer data for single file: %v", err)
@@ -344,6 +325,21 @@ func rebuildSingleFile(modernIndexer interface{}, path string, logFileManager in
 	nginx_log.UpdateSearcherShards()
 
 	return minTime, maxTime
+}
+
+// reportEmptyRebuild explains why a full rebuild had nothing to index. Reaching
+// this point means the server knows of no access log group at all, which is a
+// discovery problem rather than a finished rebuild.
+func reportEmptyRebuild(totalGroups int) {
+	discoveredPaths := len(nginx_log.GetAllLogPaths())
+
+	logger.Warnf("Full index rebuild found no access log group to index: %d log group(s) known, "+
+		"%d log path(s) registered. Nothing was indexed. An access log becomes indexable either through "+
+		"an uncommented access_log directive, or as the nginx default access log resolved from "+
+		"nginx.AccessLogPath in app.ini or from --http-log-path in `nginx -V`. Check that one of the two "+
+		"resolves to an existing regular file, and that the directory holding it is covered by "+
+		"nginx.LogDirWhiteList, by the nginx prefix, or by the directory of the default access/error log.",
+		totalGroups, discoveredPaths)
 }
 
 // rebuildAllFiles rebuilds indexes for all files with proper queue management
@@ -367,7 +363,16 @@ func rebuildAllFiles(modernIndexer interface{}, logFileManager interface{}, prog
 			releaseRebuildLock(globalLockKey)
 		}()
 	}
-	
+
+	logger.Info("Starting full modern index rebuild with queue management")
+
+	// Enumerate the log groups BEFORE dropping the metadata. GetAllLogsWithIndexGrouped
+	// merges the paths discovered from the nginx configuration with the paths recorded
+	// in the index metadata; clearing the metadata first would throw away the second
+	// source, so a rebuild would find nothing whenever the config-derived cache is not
+	// populated yet.
+	allLogs := nginx_log.GetAllLogsWithIndexGrouped()
+
 	// For full rebuild, we clear ALL existing metadata to start fresh
 	// This is different from single file/group rebuild which preserves metadata for incremental indexing
 	if logFileManager != nil {
@@ -376,9 +381,6 @@ func rebuildAllFiles(modernIndexer interface{}, logFileManager interface{}, prog
 		}
 	}
 
-	logger.Info("Starting full modern index rebuild with queue management")
-	allLogs := nginx_log.GetAllLogsWithIndexGrouped()
-	
 	// Get persistence manager for queue management
 	var persistence *indexer.PersistenceManager
 	if lfm, ok := logFileManager.(*indexer.LogFileManager); ok {
@@ -388,31 +390,28 @@ func rebuildAllFiles(modernIndexer interface{}, logFileManager interface{}, prog
 	// First pass: Set all access logs to queued status
 	queuePosition := 1
 	accessLogs := make([]*nginx_log.NginxLogWithIndex, 0)
-	
+
 	for _, log := range allLogs {
-		if log.Type == "error" {
-			logger.Infof("Skipping indexing for error log: %s", log.Path)
-			if logFileManager != nil {
-				if err := logFileManager.(indexer.MetadataManager).SaveIndexMetadata(log.Path, 0, time.Now(), 0, nil, nil); err != nil {
-					logger.Warnf("Could not reset metadata for skipped error log %s: %v", log.Path, err)
-				}
-			}
-			continue
-		}
-		
 		// Set to queued status with position
 		if persistence != nil {
 			if err := persistence.SetIndexStatus(log.Path, string(indexer.IndexStatusQueued), queuePosition, ""); err != nil {
 				logger.Errorf("Failed to set queued status for %s: %v", log.Path, err)
 			}
 		}
-		
+
 		accessLogs = append(accessLogs, log)
 		queuePosition++
 	}
 
-	// Give the frontend a moment to refresh and show queued status
-	time.Sleep(2 * time.Second)
+	if len(accessLogs) == 0 {
+		// Not a success: no access log group is known to the server at all, so
+		// the rebuild has nothing to work on. Explain why instead of letting the
+		// user read a completion message they cannot tell apart from a real one.
+		reportEmptyRebuild(len(allLogs))
+	} else {
+		// Give the frontend a moment to refresh and show queued status
+		time.Sleep(2 * time.Second)
+	}
 
 	startTime := time.Now()
 	var overallMinTime, overallMaxTime *time.Time
@@ -422,7 +421,7 @@ func rebuildAllFiles(modernIndexer interface{}, logFileManager interface{}, prog
 	var wg sync.WaitGroup
 	// Get concurrency from indexer config (FileGroupConcurrency controls both file and group level parallelism)
 	maxConcurrency := 4 // Default fallback
-	if pi, ok := modernIndexer.(*indexer.ParallelIndexer); ok {
+	if pi, ok := modernIndexer.(indexer.LogIndexer); ok {
 		config := pi.GetConfig()
 		if config.FileGroupConcurrency > 0 {
 			maxConcurrency = config.FileGroupConcurrency
@@ -449,7 +448,7 @@ func rebuildAllFiles(modernIndexer interface{}, logFileManager interface{}, prog
 			}
 
 			loopStartTime := time.Now()
-			docsCountMap, minTime, maxTime, err := modernIndexer.(*indexer.ParallelIndexer).IndexLogGroupWithProgress(logItem.Path, progressConfig)
+			docsCountMap, minTime, maxTime, err := modernIndexer.(indexer.LogIndexer).IndexLogGroupWithProgress(logItem.Path, progressConfig)
 
 			if err != nil {
 				logger.Warnf("Failed to index file group: %s, error: %v", logItem.Path, err)
@@ -511,7 +510,12 @@ func rebuildAllFiles(modernIndexer interface{}, logFileManager interface{}, prog
 	wg.Wait()
 
 	totalDuration := time.Since(startTime)
-	logger.Infof("Successfully completed full modern index rebuild in %s", totalDuration)
+	if len(accessLogs) == 0 {
+		logger.Warnf("Full modern index rebuild finished after %s without indexing anything", totalDuration)
+	} else {
+		logger.Infof("Successfully completed full modern index rebuild of %d log group(s) in %s",
+			len(accessLogs), totalDuration)
+	}
 
 	if err := modernIndexer.(indexer.FlushableIndexer).FlushAll(); err != nil {
 		logger.Errorf("Failed to flush all indexer data: %v", err)

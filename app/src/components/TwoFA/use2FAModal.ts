@@ -1,3 +1,4 @@
+import type { CosyError } from '@/lib/http/types'
 import twoFA from '@/api/2fa'
 import Authorization from '@/components/TwoFA/Authorization.vue'
 import { useAppStore, useUserStore } from '@/pinia'
@@ -83,6 +84,12 @@ function use2FAModal() {
       const modalInstance = modal.value!.confirm({
         title: $gettext('Two-factor authentication required'),
         centered: true,
+        // Let the user back out (X button or Esc) when the prompt was opened
+        // by mistake or no authenticator is at hand. Both paths go through
+        // onCancel, which rejects with TwoFACancelledError. The mask stays
+        // non-closable so a stray click does not discard a half-typed code.
+        closable: true,
+        keyboard: true,
         maskClosable: false,
         class: randomId,
         footer: null,
@@ -94,14 +101,18 @@ function use2FAModal() {
             try {
               result = await twoFA.start_secure_session_by_otp(passcode, recovery)
             }
-            catch {
+            catch (error) {
               refOTPAuthorization.value?.clearInput()
-              await message.error($gettext('Invalid passcode or recovery code'))
+              // After too many failures the server answers 429 for every
+              // code. The interceptor already shows that message, and an
+              // "invalid code" toast would wrongly blame a correct code.
+              if ((error as CosyError)?.httpStatus !== 429)
+                await message.error($gettext('Invalid passcode or recovery code'))
               return
             }
 
             modalInstance.destroy()
-            secureSessionId.value = result.session_id
+            userStore.setSecureSession(result.session_id, result.session_ttl)
             resolve(result.session_id)
 
             try {
@@ -114,9 +125,9 @@ function use2FAModal() {
             }
           }
 
-          const setSessionId = (sessionId: string) => {
+          const setSessionId = (sessionId: string, sessionTTL?: number) => {
             modalInstance.destroy()
-            secureSessionId.value = sessionId
+            userStore.setSecureSession(sessionId, sessionTTL)
             resolve(sessionId)
           }
 
@@ -125,7 +136,9 @@ function use2FAModal() {
             {
               ref: refOTPAuthorization,
               twoFAStatus,
-              class: 'mt-3 mr-34px',
+              // The right inset balances the confirm dialog icon indent. On a
+              // phone that indent already eats most of the row, so drop it.
+              class: 'mt-3 sm:mr-34px',
               onSubmitOTP: verifyOTP,
               onSubmitSecureSessionID: setSessionId,
             },

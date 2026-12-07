@@ -2,11 +2,13 @@
 import config from '@/api/config'
 import NodeSelector from '@/components/NodeSelector'
 import use2FAModal from '@/components/TwoFA/use2FAModal'
+import { useConfigFavorites } from '@/composables/useConfigFavorites'
 import { urlJoin } from '@/lib/helper'
 import { isProtectedPath } from '@/views/config/configUtils'
 
 const emit = defineEmits(['deleted'])
 const { message } = useGlobalApp()
+const { forgetFavorites } = useConfigFavorites()
 const visible = ref(false)
 const confirmText = ref('')
 
@@ -71,13 +73,14 @@ function ok() {
     return
   }
 
-  const { basePath, name, sync_node_ids } = data.value
+  const { basePath, name, isDir, sync_node_ids } = data.value
   const otpModal = use2FAModal()
 
   otpModal.open().then(() => {
     config.delete(basePath, name, sync_node_ids).then(() => {
       visible.value = false
       message.success($gettext('Deleted successfully'))
+      forgetFavorites(basePath, name, isDir)
       emit('deleted')
     })
   })
@@ -104,7 +107,7 @@ function cancel() {
       <AAlert
         v-if="isProtected"
         type="error"
-        :message="$gettext('Protected Directory')"
+        :title="$gettext('Protected Directory')"
         :description="$gettext('This directory is protected and cannot be deleted for system safety.')"
         show-icon
         class="mb-4"
@@ -113,7 +116,7 @@ function cancel() {
       <AAlert
         v-else
         type="warning"
-        :message="$gettext('This will permanently delete the %{type}.', { type: data.isDir ? $gettext('folder') : $gettext('file') })"
+        :title="$gettext('This will permanently delete the %{type}.', { type: data.isDir ? $gettext('folder') : $gettext('file') })"
         show-icon
         class="mb-4"
       />

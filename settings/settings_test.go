@@ -2,6 +2,7 @@ package settings
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,8 +26,10 @@ func TestSetup(t *testing.T) {
 
 	// Auth
 	_ = os.Setenv("NGINX_UI_AUTH_IP_WHITE_LIST", "127.0.0.1,192.168.1.1")
+	_ = os.Setenv("NGINX_UI_AUTH_TRUSTED_PROXIES", "127.0.0.1,10.0.0.0/8,2001:db8::/32")
 	_ = os.Setenv("NGINX_UI_AUTH_BAN_THRESHOLD_MINUTES", "20")
 	_ = os.Setenv("NGINX_UI_AUTH_MAX_ATTEMPTS", "20")
+	_ = os.Setenv("NGINX_UI_AUTH_SECURE_SESSION_TIMEOUT_MINUTES", "60")
 
 	// Casdoor
 	_ = os.Setenv("NGINX_UI_CASDOOR_ENDPOINT", "https://casdoor.example.com")
@@ -44,6 +47,7 @@ func TestSetup(t *testing.T) {
 	_ = os.Setenv("NGINX_UI_OIDC_REDIRECT_URI", "https://redirect.example.com")
 	_ = os.Setenv("NGINX_UI_OIDC_SCOPES", "openid profile email username")
 	_ = os.Setenv("NGINX_UI_OIDC_IDENTIFIER", "username")
+	_ = os.Setenv("NGINX_UI_OIDC_TRUST_UNVERIFIED_EMAIL", "true")
 
 	// Cert
 	_ = os.Setenv("NGINX_UI_CERT_EMAIL", "test")
@@ -79,6 +83,9 @@ func TestSetup(t *testing.T) {
 	_ = os.Setenv("NGINX_UI_NGINX_RELOAD_CMD", "nginx -s reload")
 	_ = os.Setenv("NGINX_UI_NGINX_RESTART_CMD", "nginx -s restart")
 	_ = os.Setenv("NGINX_UI_NGINX_LOG_DIR_WHITE_LIST", "/var/log/nginx")
+	_ = os.Setenv("NGINX_UI_NGINX_HOST_SERVICE_MANAGER", "launchd")
+	_ = os.Setenv("NGINX_UI_NGINX_HOST_LAUNCHD_SERVICE", "homebrew.mxcl.nginx")
+	_ = os.Setenv("NGINX_UI_NGINX_HOST_LAUNCHCTL_PATH", "/bin/launchctl")
 
 	// Node
 	_ = os.Setenv("NGINX_UI_NODE_NAME", "test")
@@ -116,8 +123,10 @@ func TestSetup(t *testing.T) {
 
 	// Auth
 	assert.Equal(t, []string{"127.0.0.1", "192.168.1.1"}, AuthSettings.IPWhiteList)
+	assert.Equal(t, []string{"127.0.0.1", "10.0.0.0/8", "2001:db8::/32"}, AuthSettings.TrustedProxies)
 	assert.Equal(t, 20, AuthSettings.BanThresholdMinutes)
 	assert.Equal(t, 20, AuthSettings.MaxAttempts)
+	assert.Equal(t, 60, AuthSettings.SecureSessionTimeoutMinutes)
 
 	// Casdoor
 	assert.Equal(t, "https://casdoor.example.com", CasdoorSettings.Endpoint)
@@ -135,6 +144,7 @@ func TestSetup(t *testing.T) {
 	assert.Equal(t, "https://redirect.example.com", OIDCSettings.RedirectUri)
 	assert.Equal(t, "openid profile email username", OIDCSettings.Scopes)
 	assert.Equal(t, "username", OIDCSettings.Identifier)
+	assert.True(t, OIDCSettings.TrustUnverifiedEmail)
 
 	// Cert
 	assert.Equal(t, "test", CertSettings.Email)
@@ -155,6 +165,7 @@ func TestSetup(t *testing.T) {
 
 	// Http
 	assert.Equal(t, "http://proxy.example.com", HTTPSettings.GithubProxy)
+	assert.Equal(t, "http://proxy.example.com:8080", HTTPSettings.HTTPProxy)
 	assert.Equal(t, true, HTTPSettings.InsecureSkipVerify)
 	assert.Equal(t, []string{"http://localhost:5173", "https://admin.example.com"}, HTTPSettings.WebSocketTrustedOrigins)
 
@@ -170,8 +181,12 @@ func TestSetup(t *testing.T) {
 	assert.Equal(t, "/var/run/nginx.pid", NginxSettings.PIDPath)
 	assert.Equal(t, "nginx -t", NginxSettings.TestConfigCmd)
 	assert.Equal(t, "nginx -s reload", NginxSettings.ReloadCmd)
-	assert.Equal(t, "nginx -s stop", NginxSettings.RestartCmd)
+	assert.Equal(t, "nginx -s restart", NginxSettings.RestartCmd)
 	assert.Equal(t, []string{"/var/log/nginx"}, NginxSettings.LogDirWhiteList)
+	assert.Equal(t, HostServiceManagerLaunchd, NginxSettings.HostServiceManager)
+	assert.Equal(t, "homebrew.mxcl.nginx", NginxSettings.HostLaunchdService)
+	assert.Equal(t, "/bin/launchctl", NginxSettings.HostLaunchctlPath)
+	assert.Empty(t, NginxSettings.GetHostSudoPrefix())
 
 	// Node
 	assert.Equal(t, "test", NodeSettings.Name)
@@ -194,4 +209,100 @@ func TestSetup(t *testing.T) {
 	assert.Equal(t, []string{"http://localhost:3002"}, WebAuthnSettings.RPOrigins)
 
 	os.Clearenv()
+}
+
+func TestGetMaintenanceHost(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{name: "default", want: "http://127.0.0.1:9000"},
+		{name: "custom host", value: "https://maintenance.internal:9443", want: "https://maintenance.internal:9443"},
+		{name: "trailing slash", value: "http://maintenance.internal/", want: "http://maintenance.internal"},
+		{name: "directive injection", value: "http://host; return 200", want: "http://127.0.0.1:9000"},
+		{name: "path", value: "https://maintenance.internal/page", want: "http://127.0.0.1:9000"},
+		{name: "credentials", value: "https://user:pass@maintenance.internal", want: "http://127.0.0.1:9000"},
+		{name: "unsupported scheme", value: "file:///tmp/page", want: "http://127.0.0.1:9000"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			nginxSettings := &Nginx{MaintenanceHost: test.value}
+			if got := nginxSettings.GetMaintenanceHost("http://127.0.0.1:9000"); got != test.want {
+				t.Fatalf("GetMaintenanceHost() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+// The official image hands Nginx restarts to s6. Opting out of the docker
+// socket features (OTA upgrade) must not bring back the generic restart, which
+// starts a daemonized Nginx outside s6 that keeps the ports.
+func TestOfficialDockerRestartsThroughS6WithoutDockerSocket(t *testing.T) {
+	t.Setenv("NGINX_UI_OFFICIAL_DOCKER", "true")
+	t.Setenv("NGINX_UI_IGNORE_DOCKER_SOCKET", "true")
+	NginxSettings.RestartCmd = ""
+
+	Init("../app.example.ini")
+
+	assert.Equal(t, "nginx -s stop", NginxSettings.RestartCmd)
+}
+
+// The opt-out documented for new installations is the environment variable
+// that sets the policy itself, so its name has to match what the parser reads.
+func TestMFARequiredEnvMatchesParsedSetting(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "app.ini")
+	assert.NoError(t, os.WriteFile(confPath, []byte("[app]\n[server]\nPort = 9000\n[auth]\nMFARequired = true\n"), 0600))
+	previous := AuthSettings.MFARequired
+	t.Cleanup(func() { AuthSettings.MFARequired = previous })
+
+	t.Setenv(MFARequiredEnv, "false")
+	Init(confPath)
+	assert.Equal(t, "NGINX_UI_AUTH_MFA_REQUIRED", MFARequiredEnv)
+	assert.True(t, MFARequiredSetByEnv())
+	assert.False(t, AuthSettings.MFARequired, "the environment overrides app.ini")
+	assert.False(t, NewInstallMFARequired(), "a new installation honors the opt-out")
+
+	t.Setenv(MFARequiredEnv, "true")
+	Init(confPath)
+	assert.True(t, AuthSettings.MFARequired)
+	assert.True(t, NewInstallMFARequired())
+}
+
+// Without the environment variable a new installation requires MFA, while an
+// existing app.ini that never stored the key keeps the old default.
+func TestNewInstallMFARequiredDefaultsOnWithoutTouchingExistingConfig(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "app.ini")
+	assert.NoError(t, os.WriteFile(confPath, []byte("[app]\n[server]\nPort = 9000\n[auth]\nMaxAttempts = 10\n"), 0600))
+	previous := AuthSettings.MFARequired
+	t.Cleanup(func() { AuthSettings.MFARequired = previous })
+	AuthSettings.MFARequired = false
+
+	t.Setenv(MFARequiredEnv, "")
+	Init(confPath)
+	assert.False(t, MFARequiredSetByEnv(), "an empty variable is not an opt-out")
+	assert.False(t, AuthSettings.MFARequired, "upgrading keeps the stored behaviour")
+	assert.True(t, NewInstallMFARequired())
+}
+
+// cosy also parses every section without the NGINX_UI_ prefix, so the
+// unprefixed variable decides the policy too and must count as an opt-out.
+func TestMFARequiredSetByUnprefixedEnv(t *testing.T) {
+	t.Setenv(MFARequiredEnv, "")
+	t.Setenv("AUTH_MFA_REQUIRED", "false")
+	assert.True(t, MFARequiredSetByEnv())
+
+	t.Setenv("AUTH_MFA_REQUIRED", " ")
+	assert.False(t, MFARequiredSetByEnv())
+}
+
+// packageDefaultAuth is the Auth value before any test or app.ini touches it.
+var packageDefaultAuth = *AuthSettings
+
+// Existing installations whose app.ini lacks the key load the package default.
+// New installations get MFA by saving it, never through this default.
+func TestMFARequiredPackageDefaultStaysOff(t *testing.T) {
+	assert.False(t, packageDefaultAuth.MFARequired)
+	assert.False(t, packageDefaultAuth.MFARequiredForSSO)
 }

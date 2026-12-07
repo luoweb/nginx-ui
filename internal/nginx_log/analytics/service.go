@@ -16,13 +16,8 @@ type Service interface {
 
 	GetGeoDistribution(ctx context.Context, req *GeoQueryRequest) (*GeoDistribution, error)
 	GetGeoDistributionByCountry(ctx context.Context, req *GeoQueryRequest, countryCode string) (*GeoDistribution, error)
+	GetGeoDistributionByProvince(ctx context.Context, req *GeoQueryRequest, countryCode, province string) (*GeoDistribution, error)
 	GetTopCountries(ctx context.Context, req *GeoQueryRequest) ([]CountryStats, error)
-	GetTopCities(ctx context.Context, req *GeoQueryRequest) ([]CityStats, error)
-	GetGeoStatsForIP(ctx context.Context, req *GeoQueryRequest, ip string) (*CityStats, error)
-
-	GetTopPaths(ctx context.Context, req *TopListRequest) ([]KeyValue, error)
-	GetTopIPs(ctx context.Context, req *TopListRequest) ([]KeyValue, error)
-	GetTopUserAgents(ctx context.Context, req *TopListRequest) ([]KeyValue, error)
 
 	ValidateLogPath(logPath string) error
 	ValidateTimeRange(startTime, endTime int64) error
@@ -32,57 +27,18 @@ type Service interface {
 
 // service implements the Service interface
 type service struct {
-	searcher           searcher.SearcherInterface
-	cardinalityCounter *searcher.Counter
+	searcher searcher.SearcherInterface
 }
 
-// NewService creates a new analytics service
+// NewService creates a new analytics service. A searcher that also implements
+// searcher.CardinalityCounter and searcher.BlockScanner, as the column store's
+// does, gets exact unique visitor counts and single-pass time buckets.
 func NewService(s searcher.SearcherInterface) Service {
-	// Try to extract shards from distributed searcher for cardinality counting
-	var cardinalityCounter *searcher.Counter
-
-	if ds, ok := s.(*searcher.Searcher); ok {
-		shards := ds.GetShards()
-
-		if len(shards) > 0 {
-			cardinalityCounter = searcher.NewCounter(shards)
-		}
-	}
-
-	return &service{
-		searcher:           s,
-		cardinalityCounter: cardinalityCounter,
-	}
+	return &service{searcher: s}
 }
 
-// Stop gracefully stops the analytics service and its components
-func (s *service) Stop() error {
-	if s.cardinalityCounter != nil {
-		return s.cardinalityCounter.Stop()
-	}
-	return nil
-}
-
-// getCardinalityCounter dynamically creates or returns a cardinality counter
-// This is necessary because shards may be updated after service initialization
-func (s *service) getCardinalityCounter() *searcher.Counter {
-	// If we already have a cardinality counter and it's still valid, use it
-	if s.cardinalityCounter != nil {
-		return s.cardinalityCounter
-	}
-
-	// Try to create a new cardinality counter from current shards
-	if ds, ok := s.searcher.(*searcher.Searcher); ok {
-		shards := ds.GetShards()
-		if len(shards) > 0 {
-			// Update our cached cardinality counter
-			s.cardinalityCounter = searcher.NewCounter(shards)
-			return s.cardinalityCounter
-		}
-	}
-
-	return nil
-}
+// Stop implements Service. The service owns nothing that needs releasing.
+func (s *service) Stop() error { return nil }
 
 // ValidateLogPath validates the log path against whitelist
 func (s *service) ValidateLogPath(logPath string) error {

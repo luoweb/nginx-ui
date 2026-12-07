@@ -5,40 +5,30 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/0xJacky/Nginx-UI/internal/nginx_log/analytics"
 	"github.com/0xJacky/Nginx-UI/internal/nginx_log/indexer"
 	"github.com/0xJacky/Nginx-UI/internal/nginx_log/searcher"
+	"github.com/0xJacky/Nginx-UI/internal/nginx_log/utils"
 	"github.com/0xJacky/Nginx-UI/settings"
-	"github.com/blevesearch/bleve/v2"
 	"github.com/uozi-tech/cosy/logger"
 	cSettings "github.com/uozi-tech/cosy/settings"
 )
 
 // Global instances for new services
 var (
-	globalSearcher         *searcher.Searcher
-	globalAnalytics        analytics.Service
-	globalIndexer          *indexer.ParallelIndexer
-	globalLogFileManager   *indexer.LogFileManager
-	servicesInitialized    bool
-	servicesInitializing   bool
-	servicesMutex          sync.RWMutex
-	shutdownCancel         context.CancelFunc
-	isShuttingDown         bool
-	lastShardUpdateAttempt int64
-)
-
-// Fallback storage when IndexingEnabled is disabled
-var (
-	fallbackCache      = make(map[string]*NginxLogCache)
-	fallbackCacheMutex sync.RWMutex
+	globalSearcher       *searcher.ColumnarSearcher
+	globalAnalytics      analytics.Service
+	globalIndexer        *indexer.ColumnarIndexer
+	globalLogFileManager *indexer.LogFileManager
+	servicesInitialized  bool
+	servicesInitializing bool
+	servicesMutex        sync.RWMutex
+	shutdownCancel       context.CancelFunc
+	isShuttingDown       bool
 )
 
 // InitializeServices initializes the new modular services
@@ -92,10 +82,28 @@ func InitializeServices(ctx context.Context) {
 	servicesInitializing = false
 	servicesMutex.Unlock()
 
-	logger.Info("Modern nginx log services initialization completed")
+	// Seed the brand-new manager with the log paths already discovered from the
+	// nginx configuration. The manager is created empty on every start, and the
+	// config scanner only refills it on a config change or on its five-minute
+	// periodic sweep, so without this a rebuild triggered right after advanced
+	// indexing is (re-)enabled would see zero log groups.
+	if seeded := seedLogFileManager(logFileManagerInstance); seeded > 0 {
+		logger.Infof("Seeded %d nginx log path(s) from the configuration scan into the log file manager", seeded)
+	} else {
+		logger.Info("No nginx log path discovered from the configuration yet; " +
+			"the config scan registers them as it completes")
+	}
 
-	// Load existing shards after services are visible without blocking readers during initialization.
-	UpdateSearcherShards()
+	// Register the nginx default access and error logs as well. They are not
+	// declared by any configuration file, so scanForLogDirectives never finds
+	// them; a server whose access_log directives are all commented out would
+	// otherwise have nothing at all to index.
+	if defaults := RefreshDefaultLogPaths(); defaults == 0 {
+		logger.Warn("No usable nginx default access/error log path resolved; " +
+			"only log paths declared by access_log/error_log directives can be indexed")
+	}
+
+	logger.Info("Modern nginx log services initialization completed")
 
 	// Initialize task scheduler after services are ready
 	go InitTaskScheduler(serviceCtx)
@@ -114,36 +122,45 @@ func InitializeServices(ctx context.Context) {
 }
 
 // initializeWithDefaults creates services with default configuration.
-func initializeWithDefaults(ctx context.Context) (*searcher.Searcher, analytics.Service, *indexer.ParallelIndexer, *indexer.LogFileManager, error) {
+func initializeWithDefaults(ctx context.Context) (*searcher.ColumnarSearcher, analytics.Service, *indexer.ColumnarIndexer, *indexer.LogFileManager, error) {
 	logger.Info("Initializing services with default configuration")
 
 	// Initialize global log parser singleton before starting indexer/searcher
 	indexer.InitLogParser()
 
-	// Create empty searcher (will be populated when indexes are available)
-	searcherConfig := searcher.DefaultSearcherConfig()
-	searcherInstance := searcher.NewSearcher(searcherConfig, []bleve.Index{})
-
-	// Initialize analytics with empty searcher
-	analyticsInstance := analytics.NewService(searcherInstance)
-
-	// Initialize parallel indexer with shard manager
 	indexerConfig := indexer.DefaultIndexerConfig()
-	// Use config directory for index path
 	indexerConfig.IndexPath = getConfigDirIndexPath()
-	shardManager := indexer.NewGroupedShardManager(indexerConfig)
-	indexerInstance := indexer.NewParallelIndexer(indexerConfig, shardManager)
-
-	// Start the indexer
-	if err := indexerInstance.Start(ctx); err != nil {
-		logger.Errorf("Failed to start parallel indexer: %v", err)
-		return nil, nil, nil, nil, fmt.Errorf("failed to start parallel indexer: %w", err)
+	indexStorageNeedsReset, err := indexer.PrepareIndexStorage(indexerConfig.IndexPath)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("failed to prepare nginx log index storage: %w", err)
 	}
 
-	// Initialize log file manager
+	indexerInstance := indexer.NewColumnarIndexer(indexerConfig)
+	indexerInstance.SetErrorLogResolver(IsErrorLogGroup)
+	if err := indexerInstance.Start(ctx); err != nil {
+		logger.Errorf("Failed to start log indexer: %v", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to start log indexer: %w", err)
+	}
+
+	// The searcher reads the indexer's store directly: rows are visible as
+	// soon as they are written, so there are no shards to swap in later.
+	searcherInstance := searcher.NewColumnarSearcher(searcher.DefaultSearcherConfig(), indexerInstance.Store())
+	analyticsInstance := analytics.NewService(searcherInstance)
+
 	logFileManagerInstance := indexer.NewLogFileManager()
 	// Inject indexer for precise doc counting before persisting
 	logFileManagerInstance.SetIndexer(indexerInstance)
+	if indexStorageNeedsReset {
+		if err := logFileManagerInstance.DeleteAllIndexMetadata(); err != nil {
+			_ = indexerInstance.Stop()
+			return nil, nil, nil, nil, fmt.Errorf("failed to reset incompatible nginx log index metadata: %w", err)
+		}
+		if err := indexer.CommitIndexStorageVersion(indexerConfig.IndexPath); err != nil {
+			_ = indexerInstance.Stop()
+			return nil, nil, nil, nil, fmt.Errorf("failed to commit nginx log index storage migration: %w", err)
+		}
+		logger.Warn("Reset incompatible nginx log indexes; a clean rebuild will be scheduled")
+	}
 
 	return searcherInstance, analyticsInstance, indexerInstance, logFileManagerInstance, nil
 }
@@ -182,7 +199,7 @@ func getConfigDirIndexPath() string {
 }
 
 // GetSearcher returns the global searcher instance
-func GetSearcher() *searcher.Searcher {
+func GetSearcher() *searcher.ColumnarSearcher {
 	servicesMutex.RLock()
 	defer servicesMutex.RUnlock()
 
@@ -190,30 +207,6 @@ func GetSearcher() *searcher.Searcher {
 		logger.Warn("Modern services not initialized, returning nil")
 		return nil
 	}
-
-	if globalSearcher == nil {
-		logger.Warn("GetSearcher: globalSearcher is nil even though services are initialized")
-		return nil
-	}
-
-	// Check searcher health status
-	isHealthy := globalSearcher.IsHealthy()
-	isRunning := globalSearcher.IsRunning()
-	logger.Debugf("GetSearcher: returning searcher, isHealthy: %v, isRunning: %v", isHealthy, isRunning)
-
-	// Auto-heal: if the searcher is running but unhealthy (likely zero shards),
-	// and the indexer is initialized, trigger an async shard swap (throttled).
-	if !isHealthy && isRunning && globalIndexer != nil {
-		now := time.Now().UnixNano()
-		prev := atomic.LoadInt64(&lastShardUpdateAttempt)
-		if now-prev > int64(5*time.Second) {
-			if atomic.CompareAndSwapInt64(&lastShardUpdateAttempt, prev, now) {
-				logger.Debugf("GetSearcher: unhealthy detected, scheduling UpdateSearcherShards()")
-				go UpdateSearcherShards()
-			}
-		}
-	}
-
 	return globalSearcher
 }
 
@@ -230,12 +223,14 @@ func GetAnalytics() analytics.Service {
 	return globalAnalytics
 }
 
-// GetIndexer returns the global indexer instance
-func GetIndexer() *indexer.ParallelIndexer {
+// GetIndexer returns the global indexer instance, or nil.
+func GetIndexer() indexer.LogIndexer {
 	servicesMutex.RLock()
 	defer servicesMutex.RUnlock()
 
-	if !servicesInitialized {
+	// Return a plain nil, not a nil *ColumnarIndexer in an interface, so
+	// callers' nil checks work.
+	if !servicesInitialized || globalIndexer == nil {
 		return nil
 	}
 
@@ -260,8 +255,7 @@ func GetLogFileManager() *indexer.LogFileManager {
 	return globalLogFileManager
 }
 
-// NginxLogCache Type aliases for backward compatibility
-type NginxLogCache = indexer.NginxLogCache
+// NginxLogWithIndex is a log path with its index status.
 type NginxLogWithIndex = indexer.NginxLogWithIndex
 
 // Constants for backward compatibility
@@ -271,73 +265,6 @@ const (
 	IndexStatusNotIndexed = string(indexer.IndexStatusNotIndexed)
 )
 
-// Legacy compatibility functions for log cache system
-
-// AddLogPath adds a log path to the log cache with the source config file
-func AddLogPath(path, logType, name, configFile string) {
-	if manager := GetLogFileManager(); manager != nil {
-		manager.AddLogPath(path, logType, name, configFile)
-		return
-	}
-
-	// Fallback storage
-	fallbackCacheMutex.Lock()
-	defer fallbackCacheMutex.Unlock()
-
-	fallbackCache[path] = &NginxLogCache{
-		Path:       path,
-		Type:       logType,
-		Name:       name,
-		ConfigFile: configFile,
-	}
-}
-
-// RemoveLogPathsFromConfig removes all log paths associated with a specific config file
-func RemoveLogPathsFromConfig(configFile string) {
-	if manager := GetLogFileManager(); manager != nil {
-		manager.RemoveLogPathsFromConfig(configFile)
-		return
-	}
-
-	// Fallback removal
-	fallbackCacheMutex.Lock()
-	defer fallbackCacheMutex.Unlock()
-
-	for p, entry := range fallbackCache {
-		if entry.ConfigFile == configFile {
-			delete(fallbackCache, p)
-		}
-	}
-}
-
-// GetAllLogPaths returns all cached log paths, optionally filtered
-func GetAllLogPaths(filters ...func(*NginxLogCache) bool) []*NginxLogCache {
-	if manager := GetLogFileManager(); manager != nil {
-		return manager.GetAllLogPaths(filters...)
-	}
-
-	// Fallback list
-	fallbackCacheMutex.RLock()
-	defer fallbackCacheMutex.RUnlock()
-
-	var logs []*NginxLogCache
-	for _, entry := range fallbackCache {
-		include := true
-		for _, f := range filters {
-			if !f(entry) {
-				include = false
-				break
-			}
-		}
-		if include {
-			// Create a copy to avoid external mutation
-			e := *entry
-			logs = append(logs, &e)
-		}
-	}
-	return logs
-}
-
 // GetAllLogsWithIndex returns all cached log paths with their index status
 func GetAllLogsWithIndex(filters ...func(*NginxLogWithIndex) bool) []*NginxLogWithIndex {
 	if manager := GetLogFileManager(); manager != nil {
@@ -345,11 +272,9 @@ func GetAllLogsWithIndex(filters ...func(*NginxLogWithIndex) bool) []*NginxLogWi
 	}
 
 	// Fallback: produce basic entries without indexing metadata
-	fallbackCacheMutex.RLock()
-	defer fallbackCacheMutex.RUnlock()
-
-	result := make([]*NginxLogWithIndex, 0, len(fallbackCache))
-	for _, c := range fallbackCache {
+	entries := registryEntriesSnapshot()
+	result := make([]*NginxLogWithIndex, 0, len(entries))
+	for _, c := range entries {
 		lw := &NginxLogWithIndex{
 			Path:        c.Path,
 			Type:        c.Type,
@@ -379,11 +304,8 @@ func GetAllLogsWithIndexGrouped(filters ...func(*NginxLogWithIndex) bool) []*Ngi
 	}
 
 	// Fallback grouping by base log name (handle simple rotation patterns)
-	fallbackCacheMutex.RLock()
-	defer fallbackCacheMutex.RUnlock()
-
 	grouped := make(map[string]*NginxLogWithIndex)
-	for _, c := range fallbackCache {
+	for _, c := range registryEntriesSnapshot() {
 		base := getBaseLogNameBasic(c.Path)
 		if existing, ok := grouped[base]; ok {
 			// Preserve most recent non-indexed default; nothing to aggregate in basic mode
@@ -425,64 +347,11 @@ func GetAllLogsWithIndexGrouped(filters ...func(*NginxLogWithIndex) bool) []*Ngi
 
 // --- Fallback helpers ---
 
-// getBaseLogNameBasic attempts to derive the base log file for a rotated file name.
-// Mirrors the logic used by the indexer, simplified for basic mode.
+// getBaseLogNameBasic derives the base log file for a rotated file name.
+// It delegates to the canonical implementation so fallback-mode grouping
+// matches the MainLogPath persisted by the indexer.
 func getBaseLogNameBasic(filePath string) string {
-	dir := filepath.Dir(filePath)
-	filename := filepath.Base(filePath)
-
-	// Remove compression extensions
-	for _, ext := range []string{".gz", ".bz2", ".xz", ".lz4"} {
-		filename = strings.TrimSuffix(filename, ext)
-	}
-
-	// Check YYYY.MM.DD at end
-	parts := strings.Split(filename, ".")
-	if len(parts) >= 4 {
-		lastThree := strings.Join(parts[len(parts)-3:], ".")
-		if matched, _ := regexp.MatchString(`^\d{4}\.\d{2}\.\d{2}$`, lastThree); matched {
-			base := strings.Join(parts[:len(parts)-3], ".")
-			return filepath.Join(dir, base)
-		}
-	}
-
-	// Single-part date suffix (YYYYMMDD / YYYY-MM-DD / YYMMDD)
-	if len(parts) >= 2 {
-		last := parts[len(parts)-1]
-		if isFullDatePatternBasic(last) {
-			base := strings.Join(parts[:len(parts)-1], ".")
-			return filepath.Join(dir, base)
-		}
-	}
-
-	// Numbered rotation: access.log.1
-	if m := regexp.MustCompile(`^(.+)\.(\d{1,3})$`).FindStringSubmatch(filename); len(m) > 1 {
-		base := m[1]
-		return filepath.Join(dir, base)
-	}
-
-	// Middle-numbered rotation: access.1.log
-	if m := regexp.MustCompile(`^(.+)\.(\d{1,3})\.log$`).FindStringSubmatch(filename); len(m) > 1 {
-		base := m[1] + ".log"
-		return filepath.Join(dir, base)
-	}
-
-	// Fallback: return original path
-	return filePath
-}
-
-func isFullDatePatternBasic(s string) bool {
-	patterns := []string{
-		`^\d{8}$`,             // YYYYMMDD
-		`^\d{4}-\d{2}-\d{2}$`, // YYYY-MM-DD
-		`^\d{6}$`,             // YYMMDD
-	}
-	for _, p := range patterns {
-		if matched, _ := regexp.MatchString(p, s); matched {
-			return true
-		}
-	}
-	return false
+	return utils.MainLogPathFromFile(filePath)
 }
 
 // SetIndexingStatus sets the indexing status for a specific file path
@@ -500,99 +369,24 @@ func GetIndexingFiles() []string {
 	return []string{}
 }
 
-// UpdateSearcherShards fetches all shards from the indexer and performs zero-downtime shard updates.
-// Uses Bleve IndexAlias.Swap() for atomic shard replacement without recreating the searcher.
-// This function is safe for concurrent use and maintains service availability during index rebuilds.
-func UpdateSearcherShards() {
-	// Schedule async update to avoid blocking indexing operations
-	logger.Debugf("UpdateSearcherShards: Scheduling async shard update")
-	go updateSearcherShardsAsync()
-}
-
-// updateSearcherShardsAsync performs the actual shard update asynchronously
-func updateSearcherShardsAsync() {
-	// Small delay to let indexing operations complete
-	time.Sleep(500 * time.Millisecond)
-
-	logger.Debugf("updateSearcherShardsAsync: Attempting to acquire write lock...")
-	servicesMutex.Lock()
-	logger.Debugf("updateSearcherShardsAsync: Write lock acquired")
-	defer func() {
-		logger.Debugf("updateSearcherShardsAsync: Releasing write lock...")
-		servicesMutex.Unlock()
-	}()
-	updateSearcherShardsLocked()
-}
-
-// updateSearcherShardsLocked performs the actual update logic assumes the caller holds the lock.
-// Uses Bleve IndexAlias.Swap() for zero-downtime shard updates following official best practices.
-func updateSearcherShardsLocked() {
-	if !servicesInitialized || globalIndexer == nil {
-		logger.Warn("Cannot update searcher shards, services not fully initialized.")
-		return
-	}
-
-	// Check if indexer is healthy before getting shards
-	if !globalIndexer.IsHealthy() {
-		logger.Warn("Cannot update searcher shards, indexer is not healthy")
-		return
-	}
-
-	newShards := globalIndexer.GetAllShards()
-	logger.Infof("Retrieved %d new shards from indexer for hot-swap update", len(newShards))
-
-	// If no searcher exists yet, create the initial one (first time setup)
-	if globalSearcher == nil {
-		logger.Info("Creating initial searcher with IndexAlias")
-		searcherConfig := searcher.DefaultSearcherConfig()
-		globalSearcher = searcher.NewSearcher(searcherConfig, newShards)
-
-		if globalSearcher == nil {
-			logger.Error("Failed to create initial searcher instance")
-			return
-		}
-
-		// Create analytics service with the initial searcher
-		globalAnalytics = analytics.NewService(globalSearcher)
-
-		isHealthy := globalSearcher.IsHealthy()
-		isRunning := globalSearcher.IsRunning()
-		logger.Infof("Initial searcher created successfully, isHealthy: %v, isRunning: %v", isHealthy, isRunning)
-		return
-	}
-
-	// For subsequent updates, use hot-swap through IndexAlias
-	// This follows Bleve best practices for zero-downtime index updates
-	if globalSearcher != nil {
-		ds := globalSearcher
-		oldShards := ds.GetShards()
-		logger.Debugf("updateSearcherShardsLocked: About to call SwapShards...")
-
-		// Perform atomic shard swap using IndexAlias
-		if err := ds.SwapShards(newShards); err != nil {
-			logger.Errorf("Failed to swap shards atomically: %v", err)
-			return
-		}
-		logger.Debugf("updateSearcherShardsLocked: SwapShards completed successfully")
-
-		logger.Infof("Successfully swapped %d old shards with %d new shards using IndexAlias",
-			len(oldShards), len(newShards))
-
-		// Verify searcher health after swap
-		isHealthy := globalSearcher.IsHealthy()
-		isRunning := globalSearcher.IsRunning()
-		logger.Infof("Post-swap searcher status: isHealthy: %v, isRunning: %v", isHealthy, isRunning)
-
-		// Note: We do NOT recreate the analytics service here since the searcher interface remains the same
-		// The Counter will automatically use the new shards through the same IndexAlias
-
-	} else {
-		logger.Warn("globalSearcher is not a Searcher, cannot perform hot-swap")
-	}
-}
+// UpdateSearcherShards used to swap freshly built Bleve shards into the
+// searcher. The column store's searcher reads the indexer's store directly
+// and sees new rows as soon as they are written, so there is nothing to swap.
+// It is kept for the indexing paths that call it after writing.
+func UpdateSearcherShards() {}
 
 // StopServices stops all running modern services
 func StopServices() {
+	// The scheduler registration is cleared outside the services lock: task
+	// recovery running inside the scheduler lock takes the services lock, so
+	// grabbing them in the opposite order here would deadlock.
+	defer resetTaskSchedulerState()
+
+	stopServicesLocked()
+}
+
+// stopServicesLocked tears down the services while holding the services lock.
+func stopServicesLocked() {
 	servicesMutex.Lock()
 	defer servicesMutex.Unlock()
 
@@ -638,6 +432,12 @@ func StopServices() {
 		globalSearcher = nil
 	}
 
+	// Release the parser singleton along with the GeoIP handle and the two
+	// 10,000-entry caches it owns. It lives in a package global, so without this
+	// it stays reachable - and resident - for the whole life of a process that
+	// has already handed its listeners over to a new binary.
+	indexer.ReleaseLogParser()
+
 	// Reset state
 	globalLogFileManager = nil
 	servicesInitialized = false
@@ -660,39 +460,39 @@ func DestroyAllIndexes(ctx context.Context) error {
 	return globalIndexer.DestroyAllIndexes(ctx)
 }
 
-// MigrateFallbackCache migrates all entries from fallback cache to LogFileManager
-// This is used when enabling advanced indexing after the application has started
-func MigrateFallbackCache() {
-	fallbackCacheMutex.RLock()
-	entries := make([]*NginxLogCache, 0, len(fallbackCache))
-	for _, entry := range fallbackCache {
-		// Create a copy to avoid race conditions
-		e := *entry
-		entries = append(entries, &e)
-	}
-	fallbackCacheMutex.RUnlock()
-
-	if len(entries) == 0 {
-		logger.Debug("No fallback cache entries to migrate")
-		return
-	}
-
+// SyncDiscoveredLogPaths copies every log path already discovered from the
+// nginx configuration into the running LogFileManager. It is idempotent and
+// never clears the registry, so it can be called after every service start.
+// Returns the number of config-derived paths handed to the manager.
+func SyncDiscoveredLogPaths() int {
 	manager := GetLogFileManager()
 	if manager == nil {
-		logger.Warn("Cannot migrate fallback cache: LogFileManager not initialized")
-		return
+		logger.Warn("Cannot sync discovered nginx log paths: LogFileManager not initialized")
+		return 0
 	}
 
-	logger.Infof("Migrating %d log paths from fallback cache to LogFileManager", len(entries))
+	// The nginx default access/error logs belong to the same manager. They are
+	// counted separately because the return value reports what the configuration
+	// scan discovered.
+	applyDefaultLogPaths(manager)
+
+	return seedLogFileManager(manager)
+}
+
+// seedLogFileManager copies the registry into the given manager. It takes the
+// manager as an argument so InitializeServices can seed the instance it just
+// created without going through the global getter.
+func seedLogFileManager(manager *indexer.LogFileManager) int {
+	configLogRegistryMutex.RLock()
+	entries := make([]NginxLogCache, 0, len(configLogRegistry))
+	for _, entry := range configLogRegistry {
+		entries = append(entries, *entry)
+	}
+	configLogRegistryMutex.RUnlock()
 
 	for _, entry := range entries {
 		manager.AddLogPath(entry.Path, entry.Type, entry.Name, entry.ConfigFile)
 	}
 
-	// Clear fallback cache after successful migration
-	fallbackCacheMutex.Lock()
-	fallbackCache = make(map[string]*NginxLogCache)
-	fallbackCacheMutex.Unlock()
-
-	logger.Info("Fallback cache migration completed successfully")
+	return len(entries)
 }

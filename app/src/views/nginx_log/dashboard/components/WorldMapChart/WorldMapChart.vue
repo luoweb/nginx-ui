@@ -2,7 +2,7 @@
 import type { EChartsOption } from 'echarts'
 import type { WorldMapData } from '@/api/nginx_log'
 import type { GeoData } from '@/composables/useGeoTranslation'
-import { ReloadOutlined } from '@ant-design/icons-vue'
+import { ReloadOutlined } from '@antdv-next/icons'
 import { MapChart } from 'echarts/charts'
 import { LegendComponent, TitleComponent, TooltipComponent, VisualMapComponent } from 'echarts/components'
 import { registerMap, use } from 'echarts/core'
@@ -23,17 +23,25 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   refresh: []
+  drillChina: []
 }>()
 
 // Register English locale
 countries.registerLocale(en)
 
 // Register ECharts components
-use([MapChart, TitleComponent, TooltipComponent, LegendComponent, VisualMapComponent, CanvasRenderer])
+use([
+  MapChart,
+  TitleComponent,
+  TooltipComponent,
+  LegendComponent,
+  VisualMapComponent,
+  CanvasRenderer,
+])
 
 const settings = useSettingsStore()
 const { theme } = storeToRefs(settings)
-const { formatGeoDisplay, translateCountry } = useGeoTranslation()
+const { formatGeoDisplay, translateCountry, isChineseLocale } = useGeoTranslation()
 
 const chartRef = useTemplateRef<InstanceType<typeof VChart>>('chartRef')
 
@@ -43,11 +51,15 @@ onMounted(() => {
 })
 
 const fontColor = computed(() => {
-  return theme.value === 'dark' ? '#b4b4b4' : '#333'
+  return theme.value === 'dark'
+    ? '#b4b4b4'
+    : '#333'
 })
 
 const backgroundColor = computed(() => {
-  return theme.value === 'dark' ? 'transparent' : '#fff'
+  return theme.value === 'dark'
+    ? 'transparent'
+    : '#fff'
 })
 
 // Color scheme for visualMap - brighter colors for dark mode to maintain visibility
@@ -59,20 +71,28 @@ const visualMapColors = computed(() => {
 
 // Default area color for regions without data
 const areaColor = computed(() => {
-  return theme.value === 'dark' ? '#2a2a2a' : '#f5f5f5'
+  return theme.value === 'dark'
+    ? '#2a2a2a'
+    : '#f5f5f5'
 })
 
 // Tooltip style for dark mode
 const tooltipBgColor = computed(() => {
-  return theme.value === 'dark' ? 'rgba(50, 50, 50, 0.9)' : 'rgba(255, 255, 255, 0.9)'
+  return theme.value === 'dark'
+    ? 'rgba(50, 50, 50, 0.9)'
+    : 'rgba(255, 255, 255, 0.9)'
 })
 
 const tooltipBorderColor = computed(() => {
-  return theme.value === 'dark' ? '#555' : '#ccc'
+  return theme.value === 'dark'
+    ? '#555'
+    : '#ccc'
 })
 
 const tooltipTextColor = computed(() => {
-  return theme.value === 'dark' ? '#e0e0e0' : '#333'
+  return theme.value === 'dark'
+    ? '#e0e0e0'
+    : '#333'
 })
 
 const mapOption = computed((): EChartsOption => {
@@ -121,7 +141,9 @@ const mapOption = computed((): EChartsOption => {
         // For countries without data, translate the name
         const englishName = params.name
         const countryCode = countries.getAlpha2Code(englishName, 'en')
-        const localizedName = countryCode ? translateCountry(countryCode) : englishName
+        const localizedName = countryCode
+          ? translateCountry(countryCode)
+          : englishName
         return `${localizedName}: ${$gettext('No data')}`
       },
     },
@@ -130,7 +152,10 @@ const mapOption = computed((): EChartsOption => {
       max: maxValue,
       left: 'left',
       top: 'bottom',
-      text: [$gettext('High'), $gettext('Low')],
+      text: [
+        $gettext('High'),
+        $gettext('Low'),
+      ],
       textStyle: {
         color: fontColor.value,
       },
@@ -160,17 +185,23 @@ const mapOption = computed((): EChartsOption => {
               const englishName = params.name
               // Convert English name back to country code
               const countryCode = countries.getAlpha2Code(englishName, 'en')
-              return countryCode ? translateCountry(countryCode) : englishName
+              return countryCode
+                ? translateCountry(countryCode)
+                : englishName
             },
           },
           itemStyle: {
-            areaColor: theme.value === 'dark' ? '#3a5a7c' : '#ffd666',
+            areaColor: theme.value === 'dark'
+              ? '#3a5a7c'
+              : '#ffd666',
           },
         },
         data: chartData,
         itemStyle: {
           areaColor: areaColor.value,
-          borderColor: theme.value === 'dark' ? '#555' : '#ddd',
+          borderColor: theme.value === 'dark'
+            ? '#555'
+            : '#ddd',
           borderWidth: 0.5,
         },
       },
@@ -184,6 +215,30 @@ watch(theme, () => {
     chartRef.value.setOption(mapOption.value, true)
   }
 })
+
+interface WorldMapClickData {
+  code?: string
+}
+
+function isWorldMapClickData(data: unknown): data is WorldMapClickData {
+  return typeof data === 'object' && data !== null && 'code' in data
+}
+
+// Clicking the China region drills down into the province-level map.
+// Non-Chinese locales never expose the China map view, so map clicks are a no-op there.
+function handleChartClick(params: unknown) {
+  if (!isChineseLocale.value || typeof params !== 'object' || params === null)
+    return
+
+  const { data, name } = params as { data?: unknown, name?: string }
+  const countryCode = isWorldMapClickData(data)
+    ? data.code
+    : countries.getAlpha2Code(name || '', 'en')
+
+  if (countryCode === 'CN') {
+    emit('drillChina')
+  }
+}
 
 // Table data for top 10 countries
 const tableData = computed(() => {
@@ -214,7 +269,7 @@ const columns = computed(() => {
       key: 'value',
       align: 'right' as const,
       sorter: (a: Record<string, unknown>, b: Record<string, unknown>) => (a.value as number) - (b.value as number),
-      customRender: ({ text }) => `${text.toLocaleString()}`,
+      render: value => `${value.toLocaleString()}`,
     },
     {
       title: $gettext('Percentage'),
@@ -222,7 +277,7 @@ const columns = computed(() => {
       key: 'percent',
       align: 'right' as const,
       sorter: (a: Record<string, unknown>, b: Record<string, unknown>) => Number.parseFloat(a.percent as string) - Number.parseFloat(b.percent as string),
-      customRender: ({ text }) => `${text}%`,
+      render: value => `${value}%`,
     },
   ]
 })
@@ -260,6 +315,7 @@ const columns = computed(() => {
             :option="mapOption"
             style="height: 400px; width: 100%"
             autoresize
+            @click="handleChartClick"
           />
         </div>
 
@@ -296,6 +352,7 @@ const columns = computed(() => {
             :option="mapOption"
             style="height: 400px; width: 100%"
             autoresize
+            @click="handleChartClick"
           />
         </div>
 

@@ -1,19 +1,33 @@
-import type { StdTableColumn } from '@uozi-admin/curd'
+import type { CustomRenderArgs, StdTableColumn } from '@uozi-admin/curd'
 import type { ExternalNotify } from '@/api/external_notify'
 import { datetimeRender, maskRender } from '@uozi-admin/curd'
 import gettext from '@/gettext'
 import EnabledSwitch from './EnabledSwitch.vue'
 import ExternalNotifyEditor from './ExternalNotifyEditor.vue'
 import configMap from './index'
+import LevelSelect from './LevelSelect.vue'
+import { pluginChannels } from './pluginChannels'
 
 const languageAvailable = gettext.available
 
-const configTypeMask = Object.keys(configMap).reduce((acc, key) => {
+// Reactive, so the plugin channels appear once they are loaded.
+const configTypeMask = reactive<Record<string, string>>(Object.keys(configMap).reduce((acc, key) => {
   acc[key] = configMap[key].name()
   return acc
-}, {})
+}, {} as Record<string, string>))
+
+watch(pluginChannels, channels => {
+  for (const channel of channels)
+    configTypeMask[channel.type] = channel.name
+}, { immediate: true })
 
 const columns: StdTableColumn[] = [
+  {
+    dataIndex: 'index',
+    title: () => $gettext('Index'),
+    customRender: ({ record }: CustomRenderArgs<ExternalNotify>) => record.id,
+    width: 80,
+  },
   {
     dataIndex: 'type',
     title: () => $gettext('Type'),
@@ -29,6 +43,13 @@ const columns: StdTableColumn[] = [
     },
   },
   {
+    dataIndex: 'description',
+    title: () => $gettext('Description'),
+    edit: {
+      type: 'input',
+    },
+  },
+  {
     dataIndex: 'language',
     title: () => $gettext('Language'),
     customRender: maskRender(languageAvailable),
@@ -40,6 +61,16 @@ const columns: StdTableColumn[] = [
       formItem: {
         required: true,
       },
+    },
+  },
+  {
+    dataIndex: 'levels',
+    title: () => $gettext('Level'),
+    hiddenInTable: true,
+    edit: {
+      type: ({ formData }: { formData: ExternalNotify }) => (
+        <LevelSelect v-model:value={formData.levels} />
+      ),
     },
   },
   {

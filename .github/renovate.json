@@ -6,6 +6,7 @@
     ":disableDependencyDashboard"
   ],
   "rangeStrategy": "bump",
+  "minimumReleaseAge": "3 days",
   "npm": {
     "commitMessageTopic": "{{prettyDepType}} {{depName}}"
   },
@@ -27,6 +28,20 @@
       "schedule": [
         "after 2am and before 3am"
       ]
+    },
+    {
+      "description": "Digest-pinned GitHub Actions have no release timestamp Renovate can age, so with the default timestamp-required behaviour minimumReleaseAge holds them forever.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["digest"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
+      "matchPackageNames": ["typescript"],
+      "allowedVersions": "!/^(6\\.|7\\.0\\.)/"
+    },
+    {
+      "matchPackageNames": ["vue-tsc"],
+      "allowedVersions": "!/^3\\.3\\.14$/"
     }
   ],
   "ignoreDeps": ["vue3-apexcharts", "gorm.io/gorm", "gorm.io/plugin/dbresolver"]

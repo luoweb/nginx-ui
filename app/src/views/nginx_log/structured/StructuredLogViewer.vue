@@ -1,15 +1,22 @@
 <script setup lang="ts">
-import type { SorterResult, TablePaginationConfig } from 'ant-design-vue/es/table/interface'
+import type { TableSorterResult as SorterResult, TablePaginationConfig } from 'antdv-next'
 import type { AccessLogEntry, AdvancedSearchRequest, PreflightResponse } from '@/api/nginx_log'
-import { DownOutlined, ExclamationCircleOutlined, ReloadOutlined } from '@ant-design/icons-vue'
-import { Tag } from 'ant-design-vue'
+import { DownOutlined, ExclamationCircleOutlined, ReloadOutlined } from '@antdv-next/icons'
+import { DatePicker, Tag } from 'antdv-next'
 import dayjs from 'dayjs'
 import nginx_log from '@/api/nginx_log'
+import gettext from '@/gettext'
 import { bytesToSize } from '@/lib/helper'
 import { useWebSocketEventBusStore } from '@/pinia'
 import LoadingState from '../components/LoadingState.vue'
 import { useIndexProgress } from '../composables/useIndexProgress'
 import SearchFilters from './components/SearchFilters.vue'
+import { isPathValidationError, timePresetRange, timePresets } from './searchHelpers'
+import { getInitialStructuredTimeRange } from './timeRange'
+
+const props = defineProps<Props>()
+
+const { RangePicker } = DatePicker
 
 interface Props {
   logPath?: string
@@ -21,9 +28,8 @@ interface SearchSummary {
   total_traffic?: number
   unique_pages?: number
   avg_traffic_per_pv?: number
+  traffic_approximate?: boolean
 }
-
-const props = defineProps<Props>()
 
 const { message } = App.useApp()
 
@@ -85,7 +91,9 @@ const dateRange = computed({
     const start = timeRange.value.start
     const end = timeRange.value.end
     // Return undefined if either value is null/undefined, otherwise return the tuple
-    return (start && end) ? [start, end] as [typeof start, typeof end] : undefined
+    return (start && end)
+      ? [start, end] as [typeof start, typeof end]
+      : undefined
   },
   set: value => {
     if (value && Array.isArray(value) && value.length === 2) {
@@ -105,7 +113,9 @@ const searchSummary = ref<SearchSummary | null>(null)
 
 // Check if current file is being indexed (from WebSocket progress events)
 const isCurrentFileIndexing = computed(() => {
-  return logPath.value ? isFileIndexing(logPath.value) : false
+  return logPath.value
+    ? isFileIndexing(logPath.value)
+    : false
 })
 
 // Check if preflight shows this specific file is available/indexed
@@ -174,9 +184,41 @@ function getDeviceColor(deviceType: string): string {
 // Get sort order for column
 function getSortOrder(fieldName: string): 'ascend' | 'descend' | undefined {
   if (sortBy.value === fieldName) {
-    return sortOrder.value === 'asc' ? 'ascend' : 'descend'
+    return sortOrder.value === 'asc'
+      ? 'ascend'
+      : 'descend'
   }
   return undefined
+}
+
+function buildLocationLabel(record: AccessLogEntry): string {
+  const isChineseLocale = gettext.current.toLowerCase().startsWith('zh')
+  const displayRegion = isChineseLocale && record.region_code?.trim() === 'CN'
+    ? '中国'
+    : record.region_code
+
+  const locationParts = [displayRegion, record.province, record.city]
+    .map(part => part?.trim())
+    .filter((part): part is string => Boolean(part))
+
+  const customParts = [
+    record.c1,
+    record.c2,
+    record.c3,
+    record.c4,
+  ]
+    .map(part => part?.trim())
+    .filter((part): part is string => Boolean(part))
+
+  const baseLabel = locationParts.join(' · ')
+  if (customParts.length === 0)
+    return baseLabel
+
+  const customLabel = customParts.join(' · ')
+  if (!baseLabel)
+    return customLabel
+
+  return `${baseLabel} · ${customLabel}`
 }
 
 // Table columns configuration
@@ -188,7 +230,7 @@ const structuredLogColumns = computed(() => [
     fixed: 'left' as const,
     sorter: true,
     sortOrder: getSortOrder('timestamp'),
-    customRender: ({ record }: { record: AccessLogEntry }) => h('span', dayjs.unix(record.timestamp).format('YYYY-MM-DD HH:mm:ss')),
+    render: (_value: unknown, record: AccessLogEntry) => h('span', dayjs.unix(record.timestamp).format('YYYY-MM-DD HH:mm:ss')),
   },
   {
     title: $gettext('IP'),
@@ -196,20 +238,15 @@ const structuredLogColumns = computed(() => [
     width: 350,
     sorter: true,
     sortOrder: getSortOrder('ip'),
-    customRender: ({ record }: { record: AccessLogEntry }) => {
-      const locationParts: string[] = []
-      if (record.region_code) {
-        locationParts.push(record.region_code)
-      }
-      if (record.province) {
-        locationParts.push(record.province)
-      }
-      if (record.city) {
-        locationParts.push(record.city)
-      }
+    render: (_value: unknown, record: AccessLogEntry) => {
+      const locationLabel = (record.ip_location_label || '').trim() || buildLocationLabel(record)
 
       return h('div', { class: 'flex items-center gap-2' }, [
-        locationParts.length > 0 ? h(Tag, { color: 'blue', size: 'small' }, { default: () => locationParts.join(' · ') }) : null,
+        locationLabel
+          ? h(Tag, { color: 'blue', size: 'small' }, {
+              default: () => locationLabel,
+            })
+          : null,
         h('span', record.ip),
       ])
     },
@@ -221,7 +258,7 @@ const structuredLogColumns = computed(() => [
       showTitle: true,
     },
     width: 350,
-    customRender: ({ record }: { record: AccessLogEntry }) => {
+    render: (_value: unknown, record: AccessLogEntry) => {
       let methodColor = 'default'
       if (record.method === 'GET')
         methodColor = 'green'
@@ -232,7 +269,9 @@ const structuredLogColumns = computed(() => [
         h(Tag, {
           color: methodColor,
           size: 'small',
-        }, { default: () => record.method }),
+        }, {
+          default: () => record.method,
+        }),
         h('span', { class: 'ml-1' }, record.path),
       ])
     },
@@ -243,7 +282,11 @@ const structuredLogColumns = computed(() => [
     width: 80,
     sorter: true,
     sortOrder: getSortOrder('status'),
-    customRender: ({ record }: { record: AccessLogEntry }) => h(Tag, { color: getStatusColor(record.status) }, { default: () => record.status }),
+    render: (_value: unknown, record: AccessLogEntry) => h(Tag, {
+      color: getStatusColor(record.status),
+    }, {
+      default: () => record.status,
+    }),
   },
   {
     title: $gettext('Size'),
@@ -251,7 +294,7 @@ const structuredLogColumns = computed(() => [
     width: 80,
     sorter: true,
     sortOrder: getSortOrder('bytes_sent'),
-    customRender: ({ record }: { record: AccessLogEntry }) => h('span', bytesToSize(record.bytes_sent)),
+    render: (_value: unknown, record: AccessLogEntry) => h('span', bytesToSize(record.bytes_sent)),
   },
   {
     title: $gettext('Browser'),
@@ -259,7 +302,7 @@ const structuredLogColumns = computed(() => [
     width: 120,
     sorter: true,
     sortOrder: getSortOrder('browser'),
-    customRender: ({ record }: { record: AccessLogEntry }) => {
+    render: (_value: unknown, record: AccessLogEntry) => {
       if (record.browser && record.browser !== 'Unknown') {
         const browserText = record.browser_version
           ? `${record.browser} ${record.browser_version}`
@@ -275,7 +318,7 @@ const structuredLogColumns = computed(() => [
     width: 120,
     sorter: true,
     sortOrder: getSortOrder('os'),
-    customRender: ({ record }: { record: AccessLogEntry }) => {
+    render: (_value: unknown, record: AccessLogEntry) => {
       if (record.os && record.os !== 'Unknown') {
         const osText = record.os_version
           ? `${record.os} ${record.os_version}`
@@ -291,8 +334,13 @@ const structuredLogColumns = computed(() => [
     width: 90,
     sorter: true,
     sortOrder: getSortOrder('device_type'),
-    customRender: ({ record }: { record: AccessLogEntry }) => record.device_type
-      ? h(Tag, { color: getDeviceColor(record.device_type), size: 'small' }, { default: () => record.device_type })
+    render: (_value: unknown, record: AccessLogEntry) => record.device_type
+      ? h(Tag, {
+          color: getDeviceColor(record.device_type),
+          size: 'small',
+        }, {
+          default: () => record.device_type,
+        })
       : null,
   },
   {
@@ -300,23 +348,11 @@ const structuredLogColumns = computed(() => [
     dataIndex: 'referer',
     ellipsis: true,
     width: 200,
-    customRender: ({ record }: { record: AccessLogEntry }) => record.referer && record.referer !== '-'
+    render: (_value: unknown, record: AccessLogEntry) => record.referer && record.referer !== '-'
       ? h('span', record.referer)
       : null,
   },
 ])
-
-// Time range presets (Grafana-style)
-const timePresets = [
-  { label: () => $gettext('Last 15 minutes'), value: () => ({ start: dayjs().subtract(15, 'minute'), end: dayjs() }) },
-  { label: () => $gettext('Last 30 minutes'), value: () => ({ start: dayjs().subtract(30, 'minute'), end: dayjs() }) },
-  { label: () => $gettext('Last hour'), value: () => ({ start: dayjs().subtract(1, 'hour'), end: dayjs() }) },
-  { label: () => $gettext('Last 4 hours'), value: () => ({ start: dayjs().subtract(4, 'hour'), end: dayjs() }) },
-  { label: () => $gettext('Last 12 hours'), value: () => ({ start: dayjs().subtract(12, 'hour'), end: dayjs() }) },
-  { label: () => $gettext('Last 24 hours'), value: () => ({ start: dayjs().subtract(24, 'hour'), end: dayjs() }) },
-  { label: () => $gettext('Last 7 days'), value: () => ({ start: dayjs().subtract(7, 'day'), end: dayjs() }) },
-  { label: () => $gettext('Last 30 days'), value: () => ({ start: dayjs().subtract(30, 'day'), end: dayjs() }) },
-]
 
 // Load structured logs function - now only uses advanced search
 async function loadLogs() {
@@ -338,13 +374,21 @@ async function performAdvancedSearch() {
       query: searchFilters.value.query || undefined,
       ip: searchFilters.value.ip || undefined,
       method: searchFilters.value.method || undefined,
-      status: searchFilters.value.status.length > 0 ? searchFilters.value.status.map(s => Number.parseInt(s)).filter(n => !Number.isNaN(n)) : undefined,
+      status: searchFilters.value.status.length > 0
+        ? searchFilters.value.status.map(s => Number.parseInt(s)).filter(n => !Number.isNaN(n))
+        : undefined,
       path: searchFilters.value.path || undefined,
       user_agent: searchFilters.value.user_agent || undefined,
       referer: searchFilters.value.referer || undefined,
-      browser: searchFilters.value.browser.length > 0 ? searchFilters.value.browser.join(',') : undefined,
-      os: searchFilters.value.os.length > 0 ? searchFilters.value.os.join(',') : undefined,
-      device: searchFilters.value.device.length > 0 ? searchFilters.value.device.join(',') : undefined,
+      browser: searchFilters.value.browser.length > 0
+        ? searchFilters.value.browser.join(',')
+        : undefined,
+      os: searchFilters.value.os.length > 0
+        ? searchFilters.value.os.join(',')
+        : undefined,
+      device: searchFilters.value.device.length > 0
+        ? searchFilters.value.device.join(',')
+        : undefined,
       limit: pageSize.value,
       offset: (currentPage.value - 1) * pageSize.value,
       sort_by: sortBy.value,
@@ -357,6 +401,12 @@ async function performAdvancedSearch() {
     searchResults.value = result.entries || []
     searchTotal.value = result.total || 0
     searchSummary.value = result.summary || null
+
+    if (result.query_warnings?.length) {
+      message.warning($gettext('Searched as plain text: %{tokens}', {
+        tokens: result.query_warnings.map(w => w.token).join(', '),
+      }))
+    }
   }
   catch (error: unknown) {
     // Check if this is a path validation error - don't show message for these
@@ -391,20 +441,18 @@ async function loadPreflight(): Promise<boolean> {
     if (preflightResponse.value.available && preflightResponse.value.time_range) {
       // Cache this path as valid and set time range
       pathValidationCache.value.set(currentPath, true)
-      // Set time range to full days: start_date 00:00:00 to end_date 23:59:59
-      const startTime = dayjs.unix(preflightResponse.value.time_range.start).startOf('day')
-      const endTime = dayjs.unix(preflightResponse.value.time_range.end).endOf('day')
-
-      timeRange.value.start = startTime
-      timeRange.value.end = endTime
+      // Keep the default query bounded even when rotated logs span years.
+      // Anchor the window to the latest indexed entry so historical logs work too.
+      timeRange.value = getInitialStructuredTimeRange(
+        dayjs.unix(preflightResponse.value.time_range.start),
+        dayjs.unix(preflightResponse.value.time_range.end),
+      )
       return true // Index is ready
     }
     else {
       // Index is not ready, will wait for event notification
       // Don't show message here - let the UI status handle it
-      // Use default range temporarily
-      timeRange.value.start = dayjs().subtract(7, 'day')
-      timeRange.value.end = dayjs()
+      timeRange.value = getInitialStructuredTimeRange()
       return false // Index not ready
     }
   }
@@ -418,15 +466,21 @@ async function loadPreflight(): Promise<boolean> {
 
     // For other errors, set fallback range but don't show error message here
     // The error will be handled by the caller
-    timeRange.value.start = dayjs().subtract(7, 'day')
-    timeRange.value.end = dayjs()
+    timeRange.value = getInitialStructuredTimeRange()
     throw error // Let the caller handle the error message
   }
 }
 
 // Apply time preset
-function applyTimePreset(preset: { value: () => { start: dayjs.Dayjs, end: dayjs.Dayjs } }) {
-  const range = preset.value()
+const timePresetItems = computed(() => timePresets.map(preset => ({
+  key: preset.key,
+  label: preset.label(),
+})))
+
+function applyTimePresetByKey(key: string) {
+  const range = timePresetRange(key)
+  if (!range)
+    return
   timeRange.value = range
   loadLogs()
 }
@@ -466,12 +520,16 @@ function handleTableChange(
   }
 
   // Handle sorting changes
-  const singleSorter = Array.isArray(sorter) ? sorter[0] : sorter
+  const singleSorter = Array.isArray(sorter)
+    ? sorter[0]
+    : sorter
 
   if (singleSorter?.field) {
     const newSortBy = mapColumnToSortField(String(singleSorter.field))
     // When order is not present, it means to clear sorting, so we revert to default
-    const newSortOrder = singleSorter.order === 'ascend' ? 'asc' : 'desc'
+    const newSortOrder = singleSorter.order === 'ascend'
+      ? 'asc'
+      : 'desc'
     const newSortField = singleSorter.order ? newSortBy : undefined
 
     // Check if sorting actually changed
@@ -533,28 +591,6 @@ function resetSorting() {
   sortOrder.value = 'desc'
   currentPage.value = 1
   performAdvancedSearch()
-}
-
-// Helper function to check if error is a path validation error
-function isPathValidationError(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false
-  }
-
-  try {
-    // Check if error response contains path validation error codes
-    const errorData = JSON.parse(error.message)
-    if (errorData.scope === 'nginx_log' && errorData.code) {
-      const code = Number.parseInt(errorData.code)
-      // Path validation error codes: 50013, 50014, 50015
-      return code === 50013 || code === 50014 || code === 50015
-    }
-  }
-  catch {
-    // Ignore parsing errors
-  }
-
-  return false
 }
 
 // Handle initialization with indexed data and search
@@ -692,24 +728,28 @@ watch(timeRange, () => {
       <div v-if="shouldShowControls" class="mb-4">
         <!-- Time Range Picker -->
         <div class="mb-4">
-          <div class="mb-2 text-sm font-medium text-gray-700 dark:text-gray-300">
-            {{ $gettext('Time Range') }}
+          <div class="mb-2 flex items-center justify-between gap-4">
+            <div class="text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ $gettext('Time Range') }}
+            </div>
+            <div class="flex flex-wrap items-center justify-end gap-3">
+              <slot name="time-range-right" />
+            </div>
           </div>
           <ASpace wrap>
             <ADropdown placement="bottomLeft">
-              <template #overlay>
-                <AMenu @click="({ key }) => applyTimePreset(timePresets[Number(key)])">
-                  <AMenuItem v-for="(preset, index) in timePresets" :key="index">
-                    {{ preset.label() }}
-                  </AMenuItem>
-                </AMenu>
+              <template #popupRender>
+                <AMenu
+                  :items="timePresetItems"
+                  @click="({ key }) => applyTimePresetByKey(String(key))"
+                />
               </template>
               <AButton>
                 {{ $gettext('Quick Select') }}
                 <DownOutlined />
               </AButton>
             </ADropdown>
-            <ARangePicker
+            <RangePicker
               v-model:value="dateRange"
               show-time
               format="YYYY-MM-DD HH:mm:ss"
@@ -777,10 +817,17 @@ watch(timeRange, () => {
               />
             </div>
             <div class="text-center">
-              <AStatistic
-                :title="$gettext('Traffic')"
-                :value="bytesToSize(searchSummary?.total_traffic || 0)"
-              />
+              <ATooltip
+                :title="searchSummary?.traffic_approximate
+                  ? $gettext('The result set is too large to sum exactly, this value is extrapolated from a sample')
+                  : undefined"
+              >
+                <AStatistic
+                  :title="$gettext('Traffic')"
+                  :prefix="searchSummary?.traffic_approximate ? '~' : undefined"
+                  :value="bytesToSize(searchSummary?.total_traffic || 0)"
+                />
+              </ATooltip>
             </div>
             <div class="text-center">
               <AStatistic
@@ -805,7 +852,17 @@ watch(timeRange, () => {
               current: currentPage,
               pageSize,
               total: searchTotal,
-              showSizeChanger: true,
+              /* Fix pagination page size selector width */
+              showSizeChanger: {
+                styles: {
+                  root: { minWidth: '100px' },
+                  content: { minWidth: '100px' },
+                  /* Ensure the dropdown has enough width */
+                  popup: {
+                    listItem: { minWidth: '100px' },
+                  },
+                },
+              },
               showQuickJumper: true,
               pageSizeOptions: ['50', '100', '200', '500', '1000'],
               showTotal: (total, range) => $gettext('%{start}-%{end} of %{total} items', {
@@ -860,19 +917,3 @@ watch(timeRange, () => {
     </div>
   </div>
 </template>
-
-<style scoped>
-/* Fix pagination page size selector width */
-:deep(.log-table-container .ant-pagination-options-size-changer .ant-select) {
-  min-width: 100px !important;
-}
-
-:deep(.log-table-container .ant-pagination-options-size-changer .ant-select-selector) {
-  min-width: 100px !important;
-}
-
-/* Ensure the dropdown has enough width */
-:deep(.ant-select-dropdown .ant-select-item) {
-  min-width: 100px;
-}
-</style>

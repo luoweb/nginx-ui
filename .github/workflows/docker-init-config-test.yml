@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'resources/docker/init-config.sh'
+      - 'resources/docker/nginx.run'
       - 'resources/docker/nginx-ui.conf'
       - 'resources/docker/nginx-ui.conf.known-hashes'
       - 'resources/docker/scripts/**'
@@ -16,6 +17,7 @@ on:
   pull_request:
     paths:
       - 'resources/docker/init-config.sh'
+      - 'resources/docker/nginx.run'
       - 'resources/docker/nginx-ui.conf'
       - 'resources/docker/nginx-ui.conf.known-hashes'
       - 'resources/docker/scripts/**'
@@ -26,11 +28,16 @@ on:
       - 'demo.Dockerfile'
       - '.github/workflows/docker-init-config-test.yml'
 
+permissions:
+  contents: read
+
 jobs:
   hash-consistency:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Verify last known-hash equals current template
         run: |
           expected=$(sha256sum resources/docker/nginx-ui.conf | awk '{print $1}')
@@ -45,7 +52,9 @@ jobs:
   bats:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install bats
         run: sudo apt-get update && sudo apt-get install -y bats
       - name: Run bats tests
@@ -54,8 +63,10 @@ jobs:
   go-self-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Run bundled config self-check tests

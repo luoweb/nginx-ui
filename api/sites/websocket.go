@@ -56,6 +56,10 @@ type WSClient struct {
 	send   chan interface{}
 	mutex  sync.RWMutex
 	closed bool
+	// secretView is the caller's view of the probe secrets. Broadcasts reach
+	// every client from the same site list, so the redaction is applied per
+	// client.
+	secretView healthCheckSecretView
 }
 
 func (c *WSClient) trySend(v interface{}) bool {
@@ -89,7 +93,7 @@ func (c *WSClient) closeSendChannel() {
 
 func (c *WSClient) writePump() {
 	for message := range c.send {
-		c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		c.conn.SetWriteDeadline(time.Now().Add(helper.WebSocketWriteWait))
 		if err := c.conn.WriteJSON(message); err != nil {
 			logger.Error("Failed to write site websocket message:", err)
 			return
@@ -102,12 +106,13 @@ var wsManager = &WSManager{
 }
 
 // AddConnection adds a WebSocket connection to the manager
-func (wm *WSManager) AddConnection(conn *websocket.Conn) *WSClient {
+func (wm *WSManager) AddConnection(conn *websocket.Conn, secretView healthCheckSecretView) *WSClient {
 	wm.mutex.Lock()
 	defer wm.mutex.Unlock()
 	client := &WSClient{
-		conn: conn,
-		send: make(chan interface{}, 16),
+		conn:       conn,
+		send:       make(chan interface{}, 16),
+		secretView: secretView,
 	}
 	wm.connections[conn] = client
 	return client
@@ -162,8 +167,7 @@ func GetManager() *WSManager {
 
 // InitWebSocketNotifications sets up the callback for site check updates
 func InitWebSocketNotifications() {
-	service := sitecheck.GetService()
-	service.SetUpdateCallback(func(sites []*sitecheck.SiteInfo) {
+	sitecheck.SetUpdateCallback(func(sites []*sitecheck.SiteInfo) {
 		wsManager.BroadcastUpdate(sites)
 	})
 }
@@ -176,15 +180,25 @@ func SiteNavigationWebSocket(c *gin.Context) {
 		return
 	}
 
-	client := wsManager.AddConnection(conn)
+	logger.Info("Site navigation WebSocket connection established")
+	serveSiteNavigation(conn, sitecheck.GetService(), healthCheckSecretViewFor(c))
+	logger.Info("Site navigation WebSocket connection closed")
+}
+
+// serveSiteNavigation runs one site navigation session until the peer closes
+// the connection or stops answering pings, then releases the connection.
+func serveSiteNavigation(conn *websocket.Conn, service *sitecheck.Service, secretView healthCheckSecretView) {
+	// Arm the keepalive before the read loop starts. The read loop below
+	// processes the pongs, so a silent peer makes the read time out and the
+	// connection leaves the broadcast manager within the pong wait.
+	keepalive := helper.StartWebSocketKeepalive(conn)
+
+	client := wsManager.AddConnection(conn, secretView)
 	defer func() {
+		keepalive.Stop()
 		wsManager.RemoveConnection(conn)
 		conn.Close()
 	}()
-
-	logger.Info("Site navigation WebSocket connection established")
-
-	service := sitecheck.GetService()
 
 	go client.writePump()
 
@@ -194,12 +208,12 @@ func SiteNavigationWebSocket(c *gin.Context) {
 		return
 	}
 
-	handleClientMessages(client, service)
-	logger.Info("Site navigation WebSocket connection closed")
+	handleClientMessages(client, keepalive, service)
 }
 
 // sendSiteData sends site data via WebSocket
 func sendSiteData(client *WSClient, msgType string, sites []*sitecheck.SiteInfo) error {
+	sites = redactSiteInfos(sites, client.secretView)
 	message := ServerMessage{
 		Type: msgType,
 		Data: sites,
@@ -213,10 +227,10 @@ func sendSiteData(client *WSClient, msgType string, sites []*sitecheck.SiteInfo)
 }
 
 // handleClientMessages handles incoming WebSocket messages
-func handleClientMessages(client *WSClient, service *sitecheck.Service) {
+func handleClientMessages(client *WSClient, keepalive *helper.WebSocketKeepalive, service *sitecheck.Service) {
 	for {
 		var msg ClientMessage
-		if err := client.conn.ReadJSON(&msg); err != nil {
+		if err := keepalive.ReadJSON(&msg); err != nil {
 			if helper.IsUnexpectedWebsocketError(err) {
 				logger.Error("WebSocket read error:", err)
 			}

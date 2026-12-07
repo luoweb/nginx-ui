@@ -15,4 +15,8 @@ export default {
   50006: () => $gettext('Config not found'),
   50007: () => $gettext('Db file not found'),
   50008: () => $gettext('Init user not exists'),
+  40307: () => $gettext('MFA enrollment is required'),
+  40308: () => $gettext('MFA verification is required'),
+  40309: () => $gettext('Cannot remove the last required MFA method'),
+  42901: () => $gettext('Too many failed attempts, please try again later'),
 }

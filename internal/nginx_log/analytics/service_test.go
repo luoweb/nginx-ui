@@ -2,8 +2,10 @@ package analytics
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/0xJacky/Nginx-UI/internal/nginx_log/searcher"
 	"github.com/stretchr/testify/assert"
@@ -21,35 +23,6 @@ func (m *MockSearcher) Search(ctx context.Context, req *searcher.SearchRequest) 
 		return nil, args.Error(1)
 	}
 	return args.Get(0).(*searcher.SearchResult), args.Error(1)
-}
-
-func (m *MockSearcher) SearchAsync(ctx context.Context, req *searcher.SearchRequest) (<-chan *searcher.SearchResult, <-chan error) {
-	args := m.Called(ctx, req)
-	return args.Get(0).(<-chan *searcher.SearchResult), args.Get(1).(<-chan error)
-}
-
-func (m *MockSearcher) Aggregate(ctx context.Context, req *searcher.AggregationRequest) (*searcher.AggregationResult, error) {
-	args := m.Called(ctx, req)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).(*searcher.AggregationResult), args.Error(1)
-}
-
-func (m *MockSearcher) Suggest(ctx context.Context, text string, field string, size int) ([]*searcher.Suggestion, error) {
-	args := m.Called(ctx, text, field, size)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).([]*searcher.Suggestion), args.Error(1)
-}
-
-func (m *MockSearcher) Analyze(ctx context.Context, text string, analyzer string) ([]string, error) {
-	args := m.Called(ctx, text, analyzer)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).([]string), args.Error(1)
 }
 
 func (m *MockSearcher) ClearCache() error {
@@ -96,33 +69,20 @@ func (m *MockSearcher) Stop() error {
 	return args.Error(0)
 }
 
-// MockCardinalityCounter implements searcher.Counter for testing
-type MockCardinalityCounter struct {
-	mock.Mock
+// countingSearcher adds exact distinct counts to the mock, as the column
+// store's searcher has them.
+type countingSearcher struct {
+	*MockSearcher
+	distinct uint64
+	asked    []*searcher.SearchRequest
 }
 
-func (m *MockCardinalityCounter) CountCardinality(ctx context.Context, req *searcher.CardinalityRequest) (*searcher.CardinalityResult, error) {
-	args := m.Called(ctx, req)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
+func (c *countingSearcher) Cardinality(_ context.Context, field string, req *searcher.SearchRequest) (uint64, error) {
+	if field != "ip" {
+		return 0, fmt.Errorf("unexpected field %s", field)
 	}
-	return args.Get(0).(*searcher.CardinalityResult), args.Error(1)
-}
-
-func (m *MockCardinalityCounter) EstimateCardinality(ctx context.Context, req *searcher.CardinalityRequest) (*searcher.CardinalityResult, error) {
-	args := m.Called(ctx, req)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).(*searcher.CardinalityResult), args.Error(1)
-}
-
-func (m *MockCardinalityCounter) BatchCountCardinality(ctx context.Context, fields []string, baseReq *searcher.CardinalityRequest) (map[string]*searcher.CardinalityResult, error) {
-	args := m.Called(ctx, fields, baseReq)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).(map[string]*searcher.CardinalityResult), args.Error(1)
+	c.asked = append(c.asked, req)
+	return c.distinct, nil
 }
 
 func TestNewService(t *testing.T) {
@@ -134,13 +94,6 @@ func TestNewService(t *testing.T) {
 }
 
 // Helper function to create a service with a mock cardinality counter
-func createServiceWithCardinalityCounter(searcher searcher.SearcherInterface, cardinalityCounter *searcher.Counter) Service {
-	return &service{
-		searcher:           searcher,
-		cardinalityCounter: cardinalityCounter,
-	}
-}
-
 func TestService_ValidateLogPath(t *testing.T) {
 	mockSearcher := &MockSearcher{}
 	s := NewService(mockSearcher)
@@ -234,125 +187,6 @@ func TestService_ValidateTimeRange(t *testing.T) {
 	}
 }
 
-func TestService_GetTopPaths_Basic(t *testing.T) {
-	mockSearcher := &MockSearcher{}
-	s := NewService(mockSearcher)
-
-	ctx := context.Background()
-	req := &TopListRequest{
-		StartTime: 1000,
-		EndTime:   2000,
-		LogPath:   "/var/log/nginx/access.log",
-		Limit:     10,
-		Field:     FieldPath,
-	}
-
-	expectedResult := &searcher.SearchResult{
-		TotalHits: 100,
-		Facets: map[string]*searcher.Facet{
-			"path_exact": {
-				Field: "path_exact",
-				Total: 100,
-				Terms: []*searcher.FacetTerm{
-					{Term: "/api/users", Count: 50},
-					{Term: "/api/posts", Count: 30},
-					{Term: "/", Count: 20},
-				},
-			},
-		},
-	}
-
-	mockSearcher.On("Search", ctx, mock.AnythingOfType("*searcher.SearchRequest")).Return(expectedResult, nil)
-
-	result, err := s.GetTopPaths(ctx, req)
-
-	assert.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.Len(t, result, 3)
-	assert.Equal(t, "/api/users", result[0].Key)
-	assert.Equal(t, 50, result[0].Value)
-	assert.Equal(t, "/api/posts", result[1].Key)
-	assert.Equal(t, 30, result[1].Value)
-
-	mockSearcher.AssertExpectations(t)
-}
-
-func TestService_GetTopPaths_NilRequest(t *testing.T) {
-	mockSearcher := &MockSearcher{}
-	s := NewService(mockSearcher)
-
-	ctx := context.Background()
-	result, err := s.GetTopPaths(ctx, nil)
-
-	assert.Error(t, err)
-	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "request cannot be nil")
-}
-
-func TestService_GetTopPaths_SearchError(t *testing.T) {
-	mockSearcher := &MockSearcher{}
-	s := NewService(mockSearcher)
-
-	ctx := context.Background()
-	req := &TopListRequest{
-		StartTime: 1000,
-		EndTime:   2000,
-		Limit:     10,
-		Field:     FieldPath,
-	}
-
-	expectedError := errors.New("search failed")
-	mockSearcher.On("Search", ctx, mock.AnythingOfType("*searcher.SearchRequest")).Return(nil, expectedError)
-
-	result, err := s.GetTopPaths(ctx, req)
-
-	assert.Error(t, err)
-	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "failed to get top paths")
-
-	mockSearcher.AssertExpectations(t)
-}
-
-func TestService_GetTopIPs_Basic(t *testing.T) {
-	mockSearcher := &MockSearcher{}
-	s := NewService(mockSearcher)
-
-	ctx := context.Background()
-	req := &TopListRequest{
-		StartTime: 1000,
-		EndTime:   2000,
-		Limit:     5,
-		Field:     FieldIP,
-	}
-
-	expectedResult := &searcher.SearchResult{
-		TotalHits: 100,
-		Facets: map[string]*searcher.Facet{
-			"ip": {
-				Field: "ip",
-				Total: 100,
-				Terms: []*searcher.FacetTerm{
-					{Term: "192.168.1.1", Count: 40},
-					{Term: "192.168.1.2", Count: 30},
-					{Term: "192.168.1.3", Count: 30},
-				},
-			},
-		},
-	}
-
-	mockSearcher.On("Search", ctx, mock.AnythingOfType("*searcher.SearchRequest")).Return(expectedResult, nil)
-
-	result, err := s.GetTopIPs(ctx, req)
-
-	assert.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.Len(t, result, 3)
-	assert.Equal(t, "192.168.1.1", result[0].Key)
-	assert.Equal(t, 40, result[0].Value)
-
-	mockSearcher.AssertExpectations(t)
-}
-
 func TestService_GetLogEntriesStats_Basic(t *testing.T) {
 	mockSearcher := &MockSearcher{}
 	s := NewService(mockSearcher)
@@ -428,135 +262,24 @@ func TestService_GetLogEntriesStats_Basic(t *testing.T) {
 	mockSearcher.AssertExpectations(t)
 }
 
-func TestService_buildBaseSearchRequest(t *testing.T) {
-	mockSearcher := &MockSearcher{}
-	s := NewService(mockSearcher).(*service)
-
-	tests := []struct {
-		name      string
-		startTime int64
-		endTime   int64
-		logPath   string
-	}{
-		{
-			name:      "with time range",
-			startTime: 1000,
-			endTime:   2000,
-			logPath:   "/var/log/nginx/access.log",
-		},
-		{
-			name:      "without time range",
-			startTime: 0,
-			endTime:   0,
-			logPath:   "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req := s.buildBaseSearchRequest(tt.startTime, tt.endTime, tt.logPath)
-
-			assert.NotNil(t, req)
-			assert.Equal(t, DefaultLimit, req.Limit)
-			assert.Equal(t, 0, req.Offset)
-			assert.True(t, req.UseCache)
-
-			if tt.startTime > 0 {
-				assert.NotNil(t, req.StartTime)
-				assert.Equal(t, tt.startTime, *req.StartTime)
-			} else {
-				assert.Nil(t, req.StartTime)
-			}
-
-			if tt.endTime > 0 {
-				assert.NotNil(t, req.EndTime)
-				assert.Equal(t, tt.endTime, *req.EndTime)
-			} else {
-				assert.Nil(t, req.EndTime)
-			}
-		})
-	}
-}
-
-func TestService_validateAndNormalizeSearchRequest(t *testing.T) {
-	mockSearcher := &MockSearcher{}
-	s := NewService(mockSearcher).(*service)
-
-	tests := []struct {
-		name    string
-		req     *searcher.SearchRequest
-		wantErr bool
-	}{
-		{
-			name:    "nil request",
-			req:     nil,
-			wantErr: true,
-		},
-		{
-			name: "valid request",
-			req: &searcher.SearchRequest{
-				Limit:  10,
-				Offset: 0,
-			},
-			wantErr: false,
-		},
-		{
-			name: "zero limit gets default",
-			req: &searcher.SearchRequest{
-				Limit:  0,
-				Offset: 0,
-			},
-			wantErr: false,
-		},
-		{
-			name: "negative offset gets normalized",
-			req: &searcher.SearchRequest{
-				Limit:  10,
-				Offset: -10,
-			},
-			wantErr: false,
-		},
-		{
-			name: "limit too high gets capped",
-			req: &searcher.SearchRequest{
-				Limit:  10000,
-				Offset: 0,
-			},
-			wantErr: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := s.validateAndNormalizeSearchRequest(tt.req)
-
-			if tt.wantErr {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-
-				if tt.req != nil {
-					if tt.name == "zero limit gets default" {
-						assert.Equal(t, DefaultLimit, tt.req.Limit)
-					}
-					if tt.name == "negative offset gets normalized" {
-						assert.Equal(t, 0, tt.req.Offset)
-					}
-					if tt.name == "limit too high gets capped" {
-						assert.Equal(t, MaxLimit, tt.req.Limit)
-					}
-				}
-			}
-		})
-	}
-}
-
 func TestService_GetDashboardAnalytics_WithCardinalityCounter(t *testing.T) {
-	mockSearcher := &MockSearcher{}
+	for _, exact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exact=%v", exact), func(t *testing.T) {
+			testDashboardUV(t, exact)
+		})
+	}
+}
 
-	// Create a mock cardinality counter for testing
-	mockCardinalityCounter := searcher.NewCounter(nil)
-	s := createServiceWithCardinalityCounter(mockSearcher, mockCardinalityCounter)
+// testDashboardUV checks where the dashboard's total UV comes from: the exact
+// count when the searcher can count distinct values, the IP facet otherwise.
+func testDashboardUV(t *testing.T, exact bool) {
+	mockSearcher := &MockSearcher{}
+	var svcSearcher searcher.SearcherInterface = mockSearcher
+	counting := &countingSearcher{MockSearcher: mockSearcher, distinct: 2500}
+	if exact {
+		svcSearcher = counting
+	}
+	s := NewService(svcSearcher)
 
 	ctx := context.Background()
 	req := &DashboardQueryRequest{
@@ -595,9 +318,11 @@ func TestService_GetDashboardAnalytics_WithCardinalityCounter(t *testing.T) {
 		},
 	}
 
-	// Mock batch search calls for hourly/daily stats (simplified - return empty for test focus)
+	// Mock batch search calls for hourly/daily stats (simplified - return empty for test focus).
+	// The time-bucket scan is the only ascending cursor scan, so match on that
+	// rather than on how many fields it happens to load.
 	mockSearcher.On("Search", ctx, mock.MatchedBy(func(r *searcher.SearchRequest) bool {
-		return len(r.Fields) == 2
+		return len(r.Fields) > 0 && r.SortBy == "timestamp" && r.SortOrder == "asc"
 	})).Return(&searcher.SearchResult{Hits: []*searcher.SearchHit{}}, nil)
 
 	// Mock URL facet search
@@ -623,21 +348,23 @@ func TestService_GetDashboardAnalytics_WithCardinalityCounter(t *testing.T) {
 			r.FacetFields[2] == "device_type"
 	})).Return(expectedResult, nil)
 
-	// The key test: Counter should be called to get accurate UV count
-	// Note: We can't easily mock the cardinality counter because it's created internally
-	// This test verifies the logic works when cardinality counter is available
-
 	result, err := s.GetDashboardAnalytics(ctx, req)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, result)
 	assert.NotNil(t, result.Summary)
-
-	// The summary should use the original facet-limited UV count (1000)
-	// since our mock cardinality counter won't actually be called
-	// In a real scenario with proper cardinality counter, this would be 2500
-	assert.Equal(t, 1000, result.Summary.TotalUV) // Limited by facet
 	assert.Equal(t, 5000, result.Summary.TotalPV) // Total hits
+
+	if exact {
+		// The exact count replaces the facet, which stops at its size.
+		assert.Equal(t, 2500, result.Summary.TotalUV)
+		require.Len(t, counting.asked, 1)
+		assert.Equal(t, req.StartTime, *counting.asked[0].StartTime)
+		assert.Equal(t, req.EndTime, *counting.asked[0].EndTime)
+		assert.True(t, counting.asked[0].UseMainLogPath)
+	} else {
+		assert.Equal(t, 1000, result.Summary.TotalUV) // Limited by facet
+	}
 
 	mockSearcher.AssertExpectations(t)
 }

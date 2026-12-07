@@ -2,7 +2,6 @@ package site
 
 import (
 	"net"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/0xJacky/Nginx-UI/internal/cache"
 	"github.com/0xJacky/Nginx-UI/internal/nginx"
+	"github.com/0xJacky/Nginx-UI/internal/nginx_log/utils"
 	"github.com/0xJacky/Nginx-UI/internal/upstream"
 	"github.com/uozi-tech/cosy/logger"
 )
@@ -20,6 +20,9 @@ type Index struct {
 	Content      string
 	Urls         []string
 	ProxyTargets []ProxyTarget
+	// LogDirectives are the file log directives of the site's own
+	// configuration file, without the nginx default fallback.
+	LogDirectives []utils.LogDirective
 }
 
 var (
@@ -96,6 +99,7 @@ func scanForSite(configPath string, content []byte) error {
 		Urls:         []string{},
 		ProxyTargets: []ProxyTarget{},
 	}
+	siteIndex.LogDirectives = utils.ScanLogDirectives(nginx.GetPrefix(), content)
 
 	// Map to track hosts, their SSL status and port
 	type hostInfo struct {
@@ -165,9 +169,9 @@ func scanForSite(configPath string, content []byte) error {
 			// Resolve relative paths: prefer same directory; fallback to nginx root (allowedRoot)
 			if !filepath.IsAbs(includePath) {
 				candidate := filepath.Join(baseDir, includePath)
-				if _, err := os.Stat(candidate); err != nil {
+				if _, err := nginx.Stat(candidate); err != nil {
 					altCandidate := filepath.Join(allowedRoot, includePath)
-					if _, altErr := os.Stat(altCandidate); altErr == nil {
+					if _, altErr := nginx.Stat(altCandidate); altErr == nil {
 						candidate = altCandidate
 					}
 				}
@@ -187,7 +191,7 @@ func scanForSite(configPath string, content []byte) error {
 				continue
 			}
 
-			includeContent, err := os.ReadFile(includeAbs)
+			includeContent, err := nginx.ReadFile(includeAbs)
 			if err != nil {
 				logger.Debugf("Failed to read include file during site scan: %s, error: %v", includeAbs, err)
 				continue
@@ -314,8 +318,8 @@ func scanForSite(configPath string, content []byte) error {
 	// Parse proxy targets from the configuration content
 	siteIndex.ProxyTargets = upstream.ParseProxyTargetsFromRawContent(string(content))
 
-	// Only store if we found valid URLs or proxy targets
-	if len(siteIndex.Urls) > 0 || len(siteIndex.ProxyTargets) > 0 {
+	// Only store if we found valid URLs, proxy targets or log directives
+	if len(siteIndex.Urls) > 0 || len(siteIndex.ProxyTargets) > 0 || len(siteIndex.LogDirectives) > 0 {
 		siteIndexMutex.Lock()
 		IndexedSites[filepath.Base(configPath)] = &siteIndex
 		siteIndexMutex.Unlock()

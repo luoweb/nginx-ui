@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,7 +36,7 @@ func NewS3Client(autoBackup *model.AutoBackup) (*S3Client, error) {
 	// Determine endpoint and SSL settings
 	endpoint := autoBackup.S3Endpoint
 	if endpoint == "" {
-		endpoint = "s3.amazonaws.com"
+		endpoint = "https://s3.amazonaws.com"
 	}
 
 	var secure bool
@@ -152,18 +153,96 @@ func (s3c *S3Client) UploadBackupFiles(ctx context.Context, result *ExecutionRes
 func (s3c *S3Client) TestS3Connection(ctx context.Context) error {
 	logger.Infof("Testing S3 connection: bucket=%s", s3c.bucket)
 
-	// Try to check if the bucket exists and is accessible
-	exists, err := s3c.client.BucketExists(ctx, s3c.bucket)
-	if err != nil {
-		return cosy.WrapErrorWithParams(ErrAutoBackupS3Upload, fmt.Sprintf("S3 connection test failed: %v", err))
+	// List at most one object instead of calling BucketExists. BucketExists
+	// sends HEAD /bucket/, which some S3-compatible providers answer with a
+	// 404 even though they serve the ListObjectsV2 request on the same path
+	// (issue #2170). Listing also proves the read permission backups need.
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	objects := s3c.client.ListObjects(listCtx, s3c.bucket, minio.ListObjectsOptions{MaxKeys: 1})
+	first, ok := <-objects
+
+	// Stop the listing after the first result and drain the channel, so the
+	// goroutine behind ListObjects neither pages through the bucket nor
+	// blocks on a send nobody reads.
+	cancel()
+	for range objects {
 	}
 
-	if !exists {
-		return cosy.WrapErrorWithParams(ErrAutoBackupS3Upload, fmt.Sprintf("S3 bucket does not exist: %s", s3c.bucket))
+	if ok && first.Err != nil && !isTruncatedWithoutContinuationToken(first.Err) {
+		if minio.ToErrorResponse(first.Err).Code == minio.NoSuchBucket {
+			return cosy.WrapErrorWithParams(ErrAutoBackupS3Upload, fmt.Sprintf("S3 bucket does not exist: %s", s3c.bucket))
+		}
+		return cosy.WrapErrorWithParams(ErrAutoBackupS3Upload, fmt.Sprintf("S3 connection test failed: %v", first.Err))
 	}
 
 	logger.Infof("S3 connection test successful: bucket=%s", s3c.bucket)
 	return nil
+}
+
+// isTruncatedWithoutContinuationToken reports the client-side validation error
+// minio-go returns after decoding a 200 OK ListObjectsV2 XML response that sets
+// IsTruncated=true without NextContinuationToken. Some S3-compatible providers
+// omit the token when capped by max-keys=1, even though the bucket is reachable.
+func isTruncatedWithoutContinuationToken(err error) bool {
+	var errResp minio.ErrorResponse
+	if !errors.As(err, &errResp) {
+		return false
+	}
+	return errResp.StatusCode == 0 &&
+		errResp.Code == minio.NotImplemented &&
+		errResp.Message == "Truncated response should have continuation token set"
+}
+
+const defaultListObjectsTimeout = 5 * time.Minute
+
+func (s3c *S3Client) listObjectKeys(ctx context.Context, prefix string) ([]string, error) {
+	return s3c.listObjectKeysWithTimeout(ctx, prefix, defaultListObjectsTimeout)
+}
+
+func (s3c *S3Client) listObjectKeysWithTimeout(ctx context.Context, prefix string, timeout time.Duration) ([]string, error) {
+	keys, err := s3c.listObjectKeysWithOptions(ctx, prefix, minio.ListObjectsOptions{Prefix: prefix})
+	if err != nil && isTruncatedWithoutContinuationToken(err) {
+		fallbackCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return s3c.listObjectKeysWithOptions(fallbackCtx, prefix, minio.ListObjectsOptions{Prefix: prefix, UseV1: true})
+	}
+	return keys, err
+}
+
+func (s3c *S3Client) listObjectKeysWithOptions(ctx context.Context, prefix string, opts minio.ListObjectsOptions) ([]string, error) {
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var names []string
+	var seen map[string]struct{}
+	if opts.UseV1 {
+		seen = make(map[string]struct{})
+	}
+	objects := s3c.client.ListObjects(listCtx, s3c.bucket, opts)
+	for object := range objects {
+		if object.Err != nil {
+			cancel()
+			for range objects {
+			}
+			return nil, fmt.Errorf("failed to list S3 objects: %w", object.Err)
+		}
+		if seen != nil {
+			if _, exists := seen[object.Key]; exists {
+				cancel()
+				for range objects {
+				}
+				return nil, fmt.Errorf("failed to list S3 objects: duplicate key %q during paginated V1 listing", object.Key)
+			}
+			seen[object.Key] = struct{}{}
+		}
+		names = append(names, strings.TrimPrefix(object.Key, prefix))
+	}
+	if err := listCtx.Err(); err != nil {
+		return nil, fmt.Errorf("failed to list S3 objects: %w", err)
+	}
+	return names, nil
 }
 
 // getS3Region returns the S3 region, defaulting to us-east-1 if not specified.
@@ -191,22 +270,15 @@ func getS3Region(region string) string {
 // Returns:
 //   - string: Properly formatted S3 object key
 func constructS3Key(storagePath, filename string) string {
-	// Ensure storage path doesn't start with slash and ends with slash
+	// Ensure storage path doesn't start with slash and ends with slash.
+	// A path made only of slashes ("/", "//") means the bucket root, and
+	// trimming it leaves an empty prefix rather than an out-of-range index.
+	storagePath = strings.Trim(storagePath, "/")
 	if storagePath == "" {
 		return filename
 	}
 
-	// Remove leading slash if present
-	if storagePath[0] == '/' {
-		storagePath = storagePath[1:]
-	}
-
-	// Add trailing slash if not present
-	if storagePath[len(storagePath)-1] != '/' {
-		storagePath += "/"
-	}
-
-	return storagePath + filename
+	return storagePath + "/" + filename
 }
 
 // readFileContent reads the entire content of a file into memory.

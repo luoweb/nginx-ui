@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"context"
 	"os"
 
 	"github.com/0xJacky/Nginx-UI/internal/config"
@@ -27,7 +28,7 @@ func GetStreamInfo(name string) (*Info, error) {
 		return nil, err
 	}
 
-	fileInfo, err := os.Stat(path)
+	fileInfo, err := nginx.Stat(path)
 	if os.IsNotExist(err) {
 		return nil, ErrStreamNotFound
 	}
@@ -42,19 +43,25 @@ func GetStreamInfo(name string) (*Info, error) {
 		return nil, err
 	}
 
-	if _, err := os.Stat(enabledPath); os.IsNotExist(err) {
+	if _, err := nginx.Stat(enabledPath); os.IsNotExist(err) {
 		status = config.StatusDisabled
 	}
 
 	// Retrieve or create stream model from database
 	s := query.Stream
-	streamModel, err := s.Where(s.Path.Eq(path)).FirstOrCreate()
+	streamModel, err := s.Where(s.Path.Eq(path)).Preload(s.Namespace).FirstOrCreate()
 	if err != nil {
 		return nil, err
 	}
 
+	// Remote namespaces never create a local symlink, their state lives in the
+	// database instead.
+	if streamModel.Namespace.IsRemoteDeploy() {
+		status = remoteStatus(streamModel.RemoteEnabled)
+	}
+
 	// Read raw content
-	rawContent, err := os.ReadFile(path)
+	rawContent, err := nginx.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -80,14 +87,14 @@ func GetStreamInfo(name string) (*Info, error) {
 }
 
 // SaveStreamConfig saves stream configuration with database update
-func SaveStreamConfig(name, content string, namespaceID uint64, syncNodeIDs []uint64, overwrite bool, postAction string) error {
+func SaveStreamConfig(ctx context.Context, name, content string, namespaceID uint64, syncNodeIDs []uint64, overwrite bool, postAction string, opts ...MutateOption) error {
 	// Get stream from database or create if not exists
 	path, err := ResolveAvailablePath(name)
 	if err != nil {
 		return err
 	}
 
-	err = config.ValidateConfigFile(path, content)
+	err = config.ValidateConfigFileWithRestricted(path, content, resolveMutateOptions(opts).allowRestrictedDirectives)
 	if err != nil {
 		return err
 	}
@@ -115,5 +122,5 @@ func SaveStreamConfig(name, content string, namespaceID uint64, syncNodeIDs []ui
 	}
 
 	// Save the stream configuration file
-	return Save(name, content, overwrite, syncNodeIDs, postAction)
+	return Save(ctx, name, content, overwrite, syncNodeIDs, postAction, opts...)
 }

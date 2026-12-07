@@ -1,7 +1,11 @@
 package model
 
 import (
+	"errors"
+	"fmt"
+
 	"github.com/0xJacky/Nginx-UI/internal/crypto"
+	"github.com/0xJacky/Nginx-UI/settings"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/spf13/cast"
 	"gorm.io/gorm"
@@ -27,29 +31,52 @@ type RecoveryCodes struct {
 type User struct {
 	Model
 
-	Name          string        `json:"name" cosy:"add:max=20;update:omitempty,max=20;list:fussy;db_unique"`
-	Password      string        `json:"-" cosy:"json:password;add:required,max=20;update:omitempty,max=20"`
-	Status        bool          `json:"status" gorm:"default:1"`
-	OTPSecret     []byte        `json:"-" gorm:"type:blob"`
-	RecoveryCodes RecoveryCodes `json:"-" gorm:"serializer:json[aes]"`
-	EnabledTwoFA  bool          `json:"enabled_2fa" gorm:"-"`
-	Language      string        `json:"language" gorm:"default:en"`
+	Name            string        `json:"name" cosy:"add:max=255;update:omitempty,max=255;list:fussy;db_unique"`
+	Password        string        `json:"-" cosy:"json:password;add:required,max=72;update:omitempty,max=72"`
+	Status          bool          `json:"status" cosy:"update:omitempty" gorm:"default:1"`
+	OTPSecret       []byte        `json:"-" gorm:"type:blob"`
+	RecoveryCodes   RecoveryCodes `json:"-" gorm:"serializer:json[aes]"`
+	EnabledTwoFA    bool          `json:"enabled_2fa" gorm:"-"`
+	MFARequired     bool          `json:"mfa_required" cosy:"add:omitempty;update:omitempty" gorm:"not null;default:false"`
+	MFAVersion      uint64        `json:"-" gorm:"not null;default:0"`
+	MFAPolicySource string        `json:"mfa_policy_source" gorm:"-"`
+	MFAPending      bool          `json:"mfa_pending" gorm:"-"`
+	Language        string        `json:"language" gorm:"default:en"`
 }
 
 type AuthToken struct {
-	UserID     uint64 `json:"user_id"`
-	Token      string `json:"token"`
-	ShortToken string `json:"short_token"`
-	ExpiredAt  int64  `json:"expired_at" gorm:"default:0"`
+	UserID      uint64 `json:"user_id"`
+	Token       string `json:"token" gorm:"index:idx_auth_tokens_token,length:191"`
+	ShortToken  string `json:"short_token" gorm:"index:idx_auth_tokens_short_token,length:16"`
+	SessionHash string `json:"-" gorm:"type:varchar(64);index:idx_auth_tokens_session_hash"`
+	ExpiredAt   int64  `json:"expired_at" gorm:"default:0"`
 }
 
 func (u *User) TableName() string {
 	return "users"
 }
 
-func (u *User) AfterFind(_ *gorm.DB) error {
-	u.EnabledTwoFA = u.Enabled2FA()
+func (u *User) AfterFind(tx *gorm.DB) error {
+	enabled, err := u.enabled2FA(tx)
+	if err != nil {
+		return err
+	}
+
+	u.EnabledTwoFA = enabled
+	u.MFAPolicySource = u.MFAPolicy()
+	u.MFAPending = u.MFAPolicySource != "optional" && !(u.EnabledOTP() || enabled && settings.WebAuthnSettings.Configured())
 	return nil
+}
+
+// MFAPolicy keeps the requirement separate from credential enrollment.
+func (u *User) MFAPolicy() string {
+	if settings.AuthSettings.MFARequired {
+		return "global"
+	}
+	if u.MFARequired {
+		return "user"
+	}
+	return "optional"
 }
 
 func (u *User) EnabledOTP() bool {
@@ -68,14 +95,41 @@ func (u *User) RecoveryCodeViewed() bool {
 	return u.RecoveryCodes.LastViewed != nil
 }
 
-func (u *User) EnabledPasskey() bool {
-	var passkeys Passkey
-	db.Where("user_id", u.ID).Limit(1).Find(&passkeys)
-	return passkeys.ID != 0
+func (u *User) EnabledPasskey() (bool, error) {
+	return u.enabledPasskey(UseDB())
 }
 
-func (u *User) Enabled2FA() bool {
-	return u.EnabledOTP() || u.EnabledPasskey()
+func (u *User) enabledPasskey(tx *gorm.DB) (bool, error) {
+	if u.ID == 0 {
+		return false, nil
+	}
+	if tx == nil {
+		return false, errors.New("database is not initialized")
+	}
+
+	var passkey Passkey
+	result := tx.Session(&gorm.Session{NewDB: true}).
+		Select("id").
+		Where("user_id = ?", u.ID).
+		Limit(1).
+		Find(&passkey)
+	if result.Error != nil {
+		return false, fmt.Errorf("check whether user %d has a passkey: %w", u.ID, result.Error)
+	}
+
+	return result.RowsAffected > 0, nil
+}
+
+func (u *User) Enabled2FA() (bool, error) {
+	return u.enabled2FA(UseDB())
+}
+
+func (u *User) enabled2FA(tx *gorm.DB) (bool, error) {
+	if u.EnabledOTP() {
+		return true, nil
+	}
+
+	return u.enabledPasskey(tx)
 }
 
 func (u *User) WebAuthnID() []byte {

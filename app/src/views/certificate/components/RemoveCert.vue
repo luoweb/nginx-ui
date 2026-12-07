@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { Cert } from '@/api/cert'
 import cert from '@/api/cert'
+import use2FAModal from '@/components/TwoFA/use2FAModal'
 import { AutoCertState } from '@/constants'
 import { useWebSocket } from '@/lib/websocket'
 
@@ -8,20 +9,31 @@ const props = defineProps<{
   id: number
   disabled?: boolean
   certificate?: Cert // Certificate full information
+  /** Renders no button; the caller opens the dialog through `open`. */
+  hideTrigger?: boolean
 }>()
 
 const emit = defineEmits(['removed'])
 
 const { message } = App.useApp()
+const otpModal = use2FAModal()
 
 const modalVisible = ref(false)
 const confirmLoading = ref(false)
 const shouldRevoke = ref(false)
+const deleteOnRevokeFailure = ref(true)
 const revokeInput = ref('')
+// Files on the node a delegated certificate was issued for stay by default.
+const removeRemote = ref(false)
 
-// Check if it's a managed certificate (auto_cert === AutoCertState.Enable)
+const delegatedNodeName = computed(() => props.certificate?.delegated_node_id
+  ? props.certificate.delegated_node_name || `#${props.certificate.delegated_node_id}`
+  : '')
+
+// Managed certificates renew through ACME, including ones whose renewal is paused
 const isManagedCertificate = computed(() => {
   return props.certificate?.auto_cert === AutoCertState.Enable
+    || props.certificate?.auto_cert === AutoCertState.Paused
 })
 
 // Handle certificate deletion
@@ -30,8 +42,17 @@ function handleDelete() {
   modalVisible.value = true
 }
 
+defineExpose({ open: handleDelete })
+
+// Close modal and refresh list
+function handleRemoved() {
+  modalVisible.value = false
+  confirmLoading.value = false
+  emit('removed')
+}
+
 // Handle confirmation
-function handleConfirm() {
+async function handleConfirm() {
   // If revocation is checked but confirmation text is not correct
   if (shouldRevoke.value && revokeInput.value !== $gettext('Revoke')) {
     message.error($gettext('Please type "Revoke" to confirm'))
@@ -41,8 +62,20 @@ function handleConfirm() {
   confirmLoading.value = true
 
   if (shouldRevoke.value) {
-    // Revoke certificate using WebSocket
-    const { ws } = useWebSocket(`/api/certs/${props.id}/revoke`, false)
+    let secureSessionId = ''
+    try {
+      secureSessionId = await otpModal.open()
+    }
+    catch {
+      confirmLoading.value = false
+      return
+    }
+
+    const { ws } = useWebSocket(`/api/certs/${props.id}/revoke`, false, undefined, {
+      'X-Secure-Session-ID': secureSessionId,
+      'delete_on_failure': deleteOnRevokeFailure.value ? 'true' : undefined,
+      'remove_remote': removeRemote.value ? 'true' : undefined,
+    })
     const socket = ws.value!
 
     socket.onmessage = m => {
@@ -50,13 +83,17 @@ function handleConfirm() {
 
       if (response.status === 'success') {
         message.success($gettext('Certificate removed successfully'))
-        // Close modal and refresh list
-        modalVisible.value = false
-        confirmLoading.value = false
-        emit('removed')
+        handleRemoved()
+      }
+      else if (response.status === 'warning') {
+        // Revocation failed, but the record was deleted as requested
+        message.warning($gettext(response.message, response.args), 10)
+        handleRemoved()
       }
       else if (response.status === 'error') {
-        message.error(response.message || $gettext('Failed to revoke certificate'))
+        message.error(response.message
+          ? $gettext(response.message, response.args)
+          : $gettext('Failed to revoke certificate'))
         confirmLoading.value = false
       }
     }
@@ -68,11 +105,9 @@ function handleConfirm() {
   }
   else {
     // Only remove certificate from database
-    cert.deleteItem(props.id).then(() => {
+    cert.remove(props.id, removeRemote.value).then(() => {
       message.success($gettext('Certificate removed successfully'))
-      modalVisible.value = false
-      confirmLoading.value = false
-      emit('removed')
+      handleRemoved()
     }).catch(error => {
       message.error(error.message || $gettext('Failed to delete certificate'))
       confirmLoading.value = false
@@ -84,13 +119,16 @@ function handleConfirm() {
 function handleCancel() {
   modalVisible.value = false
   shouldRevoke.value = false
+  deleteOnRevokeFailure.value = true
   revokeInput.value = ''
+  removeRemote.value = false
 }
 </script>
 
 <template>
   <div class="inline-block">
     <AButton
+      v-if="!hideTrigger"
       type="link"
       size="small"
       danger
@@ -110,10 +148,27 @@ function handleCancel() {
       @ok="handleConfirm"
       @cancel="handleCancel"
     >
+      <template v-if="delegatedNodeName">
+        <AAlert
+          type="warning"
+          show-icon
+          :title="$gettext('This instance stops renewing the certificate and deletes its own copy. The files on %{node} stay unless you remove them below.', { node: delegatedNodeName })"
+          class="mb-4"
+        />
+        <div class="mb-4">
+          <ACheckbox v-model:checked="removeRemote">
+            {{ $gettext('Also remove the certificate files from %{node}', { node: delegatedNodeName }) }}
+          </ACheckbox>
+          <div class="remove-remote-help mt-1 ml-6">
+            {{ $gettext('They are kept when the Nginx configuration of the node still loads them.') }}
+          </div>
+        </div>
+      </template>
       <AAlert
+        v-else
         type="warning"
         show-icon
-        :message="$gettext('This operation will only remove the certificate from the database. The certificate files on the file system will not be deleted.')"
+        :title="$gettext('This operation will only remove the certificate from the database. The certificate files on the file system will not be deleted.')"
         class="mb-4"
       />
 
@@ -121,13 +176,18 @@ function handleCancel() {
         <ACheckbox v-model:checked="shouldRevoke">
           {{ $gettext('Revoke this certificate') }}
         </ACheckbox>
+        <div v-if="shouldRevoke" class="mt-2 ml-6">
+          <ACheckbox v-model:checked="deleteOnRevokeFailure">
+            {{ $gettext('Delete the certificate even if revocation fails') }}
+          </ACheckbox>
+        </div>
       </div>
 
       <div v-if="shouldRevoke">
         <AAlert
           type="error"
           show-icon
-          :message="$gettext('Revoking a certificate will affect any services currently using it. This action cannot be undone.')"
+          :title="$gettext('Revoking a certificate will affect any services currently using it. This action cannot be undone.')"
           class="mb-4"
         />
 
@@ -137,3 +197,10 @@ function handleCancel() {
     </AModal>
   </div>
 </template>
+
+<style scoped lang="less">
+.remove-remote-help {
+  font-size: 13px;
+  color: var(--ant-color-text-secondary);
+}
+</style>

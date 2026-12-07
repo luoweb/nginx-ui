@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { SelectProps } from 'antdv-next'
 import type { DNSDomain, DNSRecord } from '@/api/dns'
 import { isAllowedDnsProvider } from '@/constants/dns_providers'
 import { useDnsStore } from '@/pinia/moudule/dns'
@@ -9,7 +10,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   recordCreated: [record: DNSRecord, domain: DNSDomain]
-  recordSelected: [record: DNSRecord, domain: DNSDomain]
+  recordsSelected: [records: DNSRecord[], domain: DNSDomain]
   cleared: []
 }>()
 
@@ -17,7 +18,7 @@ const { message } = useGlobalApp()
 const dnsStore = useDnsStore()
 
 const selectedDomainId = ref<number | null>(null)
-const selectedRecordId = ref<string | null>(null)
+const selectedRecordIds = ref<string[]>([])
 const createNewRecord = ref(false)
 const loading = ref(false)
 const availableDomains = ref<DNSDomain[]>([])
@@ -30,19 +31,62 @@ const newRecordForm = reactive({
 })
 
 const recordTypes = ['A', 'AAAA', 'CNAME']
+const recordTypeOptions: SelectProps['options'] = recordTypes.map(type => ({
+  label: type,
+  value: type,
+}))
+
+function findDomainById(domainId: unknown) {
+  return availableDomains.value.find(domain => domain.id === domainId)
+}
+
+function findRecordById(recordId: unknown) {
+  return availableRecords.value.find(record => record.id === recordId)
+}
+
+const domainOptions = computed<SelectProps['options']>(() => availableDomains.value.map(domain => ({
+  key: domain.id,
+  label: domain.domain,
+  value: domain.id,
+  domainName: domain.domain,
+  credentialName: domain.dns_credential?.name,
+  hasCredential: Boolean(domain.dns_credential),
+})))
+
+const recordOptions = computed<SelectProps['options']>(() => availableRecords.value.map(record => {
+  const recordName = record.name === '@'
+    ? findDomainById(selectedDomainId.value)?.domain
+    : record.name
+
+  return {
+    key: record.id,
+    label: `${record.type} ${recordName ?? ''} → ${record.content}${record.proxied
+      ? ` ${$gettext('Proxied')}`
+      : ''}`,
+    value: record.id,
+    recordType: record.type,
+    recordName: record.name,
+    recordContent: record.content,
+    isProxied: record.proxied,
+  }
+}))
 
 // Computed properties for v-model bindings to handle null values
 const selectedDomainValue = computed({
   get: () => selectedDomainId.value ?? undefined,
   set: val => {
-    selectedDomainId.value = typeof val === 'number' ? val : null
+    selectedDomainId.value = typeof val === 'number'
+      ? val
+      : null
   },
 })
 
 const selectedRecordValue = computed({
-  get: () => selectedRecordId.value ?? undefined,
+  get: () => selectedRecordIds.value,
   set: val => {
-    selectedRecordId.value = typeof val === 'string' ? val : null
+    selectedRecordIds.value = Array.isArray(val)
+      ? val.filter((recordId): recordId is string => typeof recordId === 'string')
+      : []
   },
 })
 
@@ -144,9 +188,12 @@ async function loadRecordsForDomain(domainId: number) {
 
 // Handle domain selection change
 function onDomainChange(value: unknown) {
-  const domainId = typeof value === 'number' ? value : null
-  selectedRecordId.value = null
+  const domainId = typeof value === 'number'
+    ? value
+    : null
+  selectedRecordIds.value = []
   createNewRecord.value = false
+  emit('cleared')
   if (domainId) {
     loadRecordsForDomain(domainId)
   }
@@ -157,14 +204,24 @@ function onDomainChange(value: unknown) {
 
 // Handle record selection
 function onRecordSelect(value: unknown) {
-  const recordId = typeof value === 'string' ? value : null
+  const recordIds = Array.isArray(value)
+    ? value.filter((recordId): recordId is string => typeof recordId === 'string')
+    : []
   createNewRecord.value = false
-  if (recordId && selectedDomainId.value) {
-    const record = availableRecords.value.find(r => r.id === recordId)
+  if (recordIds.length > 0 && selectedDomainId.value) {
+    const records = recordIds.flatMap(recordId => {
+      const record = availableRecords.value.find(item => item.id === recordId)
+      return record
+        ? [record]
+        : []
+    })
     const domain = availableDomains.value.find(d => d.id === selectedDomainId.value)
-    if (record && domain) {
-      emit('recordSelected', record, domain)
+    if (records.length > 0 && domain) {
+      emit('recordsSelected', records, domain)
     }
+  }
+  else {
+    emit('cleared')
   }
 }
 
@@ -172,7 +229,8 @@ function onRecordSelect(value: unknown) {
 function onCreateNewToggle(e: { target: { checked: boolean } }) {
   const checked = e.target.checked
   if (checked) {
-    selectedRecordId.value = null
+    selectedRecordIds.value = []
+    emit('cleared')
     // Pre-fill record name from server_name
     if (props.serverName && selectedDomainId.value) {
       const domain = availableDomains.value.find(d => d.id === selectedDomainId.value)
@@ -215,7 +273,7 @@ async function createRecord() {
 
     // Reload records
     await loadRecordsForDomain(selectedDomainId.value)
-    selectedRecordId.value = record.id
+    selectedRecordIds.value = [record.id]
     createNewRecord.value = false
   }
   catch (error) {
@@ -230,7 +288,7 @@ async function createRecord() {
 // Clear selection
 function clearSelection() {
   selectedDomainId.value = null
-  selectedRecordId.value = null
+  selectedRecordIds.value = []
   createNewRecord.value = false
   availableRecords.value = []
   emit('cleared')
@@ -251,21 +309,29 @@ defineExpose({
       <AFormItem :label="$gettext('DNS Domain')">
         <ASelect
           v-model:value="selectedDomainValue"
+          :options="domainOptions"
           :placeholder="$gettext('Select DNS domain')"
           :loading="loading"
           allow-clear
           @change="onDomainChange"
         >
-          <ASelectOption
-            v-for="domain in availableDomains"
-            :key="domain.id"
-            :value="domain.id"
-          >
-            {{ domain.domain }}
-            <span v-if="domain.dns_credential" class="text-gray-400">
-              ({{ domain.dns_credential.name }})
+          <template #optionRender="{ option }">
+            {{ option.data.domainName }}
+            <span v-if="option.data.hasCredential" class="text-gray-400">
+              ({{ option.data.credentialName }})
             </span>
-          </ASelectOption>
+          </template>
+          <template #labelRender="{ label, value }">
+            <template v-if="findDomainById(value)">
+              {{ label }}
+              <span v-if="findDomainById(value)?.dns_credential" class="text-gray-400">
+                ({{ findDomainById(value)?.dns_credential?.name }})
+              </span>
+            </template>
+            <template v-else>
+              {{ label ?? value }}
+            </template>
+          </template>
         </ASelect>
       </AFormItem>
 
@@ -273,29 +339,43 @@ defineExpose({
         v-if="selectedDomainId"
         :label="$gettext('DNS Record')"
       >
-        <ASpace direction="vertical" style="width: 100%">
+        <ASpace orientation="vertical" style="width: 100%">
           <ASelect
             v-model:value="selectedRecordValue"
+            mode="multiple"
             :placeholder="$gettext('Select existing record')"
             :loading="loading"
             :disabled="createNewRecord"
+            max-tag-count="responsive"
             allow-clear
+            :options="recordOptions"
             @change="onRecordSelect"
           >
-            <ASelectOption
-              v-for="record in availableRecords"
-              :key="record.id"
-              :value="record.id"
-            >
-              <ATag :color="record.type === 'A' ? 'blue' : record.type === 'AAAA' ? 'green' : 'orange'">
-                {{ record.type }}
+            <template #optionRender="{ option }">
+              <ATag :color="option.data.recordType === 'A' ? 'blue' : option.data.recordType === 'AAAA' ? 'green' : 'orange'" class="mr-2">
+                {{ option.data.recordType }}
               </ATag>
-              {{ record.name === '@' ? availableDomains.find(d => d.id === selectedDomainId)?.domain : record.name }}
-              → {{ record.content }}
-              <ATag v-if="record.proxied" color="orange" class="ml-2">
+              {{ option.data.recordName === '@' ? findDomainById(selectedDomainId)?.domain : option.data.recordName }}
+              → {{ option.data.recordContent }}
+              <ATag v-if="option.data.isProxied" color="orange" class="ml-2">
                 {{ $gettext('Proxied') }}
               </ATag>
-            </ASelectOption>
+            </template>
+            <template #labelRender="{ label, value }">
+              <template v-if="findRecordById(value)">
+                <ATag :color="findRecordById(value)?.type === 'A' ? 'blue' : findRecordById(value)?.type === 'AAAA' ? 'green' : 'orange'" class="mr-2">
+                  {{ findRecordById(value)?.type }}
+                </ATag>
+                {{ findRecordById(value)?.name === '@' ? findDomainById(selectedDomainId)?.domain : findRecordById(value)?.name }}
+                → {{ findRecordById(value)?.content }}
+                <ATag v-if="findRecordById(value)?.proxied" color="orange" class="ml-2">
+                  {{ $gettext('Proxied') }}
+                </ATag>
+              </template>
+              <template v-else>
+                {{ label ?? value }}
+              </template>
+            </template>
           </ASelect>
 
           <ACheckbox
@@ -309,17 +389,10 @@ defineExpose({
 
       <template v-if="createNewRecord && selectedDomainId">
         <AFormItem :label="$gettext('Record Type')">
-          <ASelect v-model:value="newRecordForm.type">
-            <ASelectOption value="A">
-              A
-            </ASelectOption>
-            <ASelectOption value="AAAA">
-              AAAA
-            </ASelectOption>
-            <ASelectOption value="CNAME">
-              CNAME
-            </ASelectOption>
-          </ASelect>
+          <ASelect
+            v-model:value="newRecordForm.type"
+            :options="recordTypeOptions"
+          />
         </AFormItem>
 
         <AFormItem :label="$gettext('Record Name')">
@@ -369,7 +442,7 @@ defineExpose({
       <AAlert
         v-if="!availableDomains.length"
         type="info"
-        :message="$gettext('No DNS domains available')"
+        :title="$gettext('No DNS domains available')"
         :description="$gettext('Please add a DNS domain first in the DNS management section.')"
         show-icon
         class="mt-4"

@@ -1,19 +1,23 @@
 <script setup lang="ts">
-import type { ColumnsType } from 'ant-design-vue/es/table'
+import type { TableColumnsType } from 'antdv-next'
 import type { SocketInfo } from '@/api/upstream'
-import { ReloadOutlined } from '@ant-design/icons-vue'
-import { message, Tag } from 'ant-design-vue'
+import { ReloadOutlined } from '@antdv-next/icons'
+import { message, Tag } from 'antdv-next'
 import upstream from '@/api/upstream'
+import { useProxyAvailability } from '@/composables/useProxyAvailability'
 import { formatDateTime } from '@/lib/helper'
-import { useProxyAvailabilityStore } from '@/pinia/moudule/proxyAvailability'
+import UpstreamDiscoveries from './components/UpstreamDiscoveries.vue'
 
 const dataSource = ref<SocketInfo[]>([])
 const loading = ref(false)
+const globalHealthCheckEnabled = ref(true)
 
-// Initialize proxy availability store
-const proxyAvailabilityStore = useProxyAvailabilityStore()
+// Subscribe to the shared availability socket for this page's lifetime. The
+// connection is reference counted, so it is only closed once no other page
+// needs it either.
+const proxyAvailabilityStore = useProxyAvailability()
 
-const columns: ColumnsType<SocketInfo> = [
+const columns: TableColumnsType<SocketInfo> = [
   {
     title: () => $gettext('Socket'),
     dataIndex: 'socket',
@@ -25,7 +29,7 @@ const columns: ColumnsType<SocketInfo> = [
     dataIndex: 'upstream_name',
     key: 'upstream_name',
     width: 150,
-    customRender: ({ record }) => {
+    render: (_value, record) => {
       if (!record.upstream_name) {
         return $gettext('Direct')
       }
@@ -36,14 +40,24 @@ const columns: ColumnsType<SocketInfo> = [
     title: () => $gettext('Health Status'),
     key: 'status',
     width: 180,
-    customRender: ({ record }) => {
+    render: (_value, record) => {
+      if (!globalHealthCheckEnabled.value) {
+        return h(Tag, { color: 'warning', variant: 'filled' }, () => $gettext('Paused'))
+      }
       if (!record.status) {
         return $gettext('No Data')
       }
       const status = record.status
       return h('div', { class: 'flex items-center' }, [
-        h(Tag, { color: status.online ? 'success' : 'error', class: 'mr-2' }, () => status.online ? $gettext('Online') : $gettext('Offline')),
-        status.online ? h('span', `${status.latency.toFixed(2)}ms`) : null,
+        h(Tag, {
+          color: status.online ? 'success' : 'error',
+          class: 'mr-2',
+        }, () => status.online
+          ? $gettext('Online')
+          : $gettext('Offline')),
+        status.online
+          ? h('span', `${status.latency.toFixed(2)}ms`)
+          : null,
       ])
     },
   },
@@ -52,8 +66,10 @@ const columns: ColumnsType<SocketInfo> = [
     dataIndex: 'last_check',
     key: 'last_check',
     width: 180,
-    customRender: ({ text }) => {
-      return text ? formatDateTime(text) : '-'
+    render: value => {
+      return value
+        ? formatDateTime(value)
+        : '-'
     },
   },
   {
@@ -95,6 +111,7 @@ async function loadData() {
   try {
     const res = await upstream.getSocketList()
     dataSource.value = res.data
+    globalHealthCheckEnabled.value = res.global_health_check_enabled
   }
   catch {
     message.error('Failed to load socket data')
@@ -105,7 +122,9 @@ async function loadData() {
 }
 
 async function handleToggleEnabled(socket: string, enabled: boolean | string | number) {
-  const isEnabled = typeof enabled === 'boolean' ? enabled : Boolean(enabled)
+  const isEnabled = typeof enabled === 'boolean'
+    ? enabled
+    : Boolean(enabled)
   try {
     await upstream.updateSocketConfig(socket, { enabled: isEnabled })
     message.success(`Health check ${isEnabled ? 'enabled' : 'disabled'} for ${socket}`)
@@ -116,56 +135,66 @@ async function handleToggleEnabled(socket: string, enabled: boolean | string | n
   }
 }
 
-// Start monitoring when component mounts
 onMounted(async () => {
   await loadData()
-  // Start real-time monitoring for availability updates
-  proxyAvailabilityStore.startMonitoring()
-})
-
-// Clean up WebSocket connections when component unmounts
-onUnmounted(() => {
-  proxyAvailabilityStore.stopMonitoring()
 })
 </script>
 
 <template>
-  <ACard :title="$gettext('Upstream Sockets')">
-    <template #extra>
-      <AButton :loading @click="loadData">
-        <template #icon>
-          <ReloadOutlined />
-        </template>
-      </AButton>
-    </template>
-
-    <ATable
-      :columns="columns"
-      :data-source="enrichedDataSource"
-      :loading="loading"
-      :pagination="false"
-      :scroll="{ x: 1400 }"
-      row-key="socket"
-    >
-      <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'socket'">
-          <ATag color="default" :bordered="false" class="socket-tag">
-            <template #icon>
-              <span v-if="record.type === 'upstream'" class="target-type-icon">U</span>
-              <span v-else class="target-type-icon">P</span>
-            </template>
-            {{ record.socket }}
-          </ATag>
-        </template>
-        <template v-if="column.key === 'enabled'">
-          <ASwitch
-            v-model:checked="record.enabled"
-            @change="handleToggleEnabled(record.socket, $event)"
-          />
-        </template>
+  <div>
+    <ACard :title="$gettext('Upstream Sockets')">
+      <template #extra>
+        <AButton :loading @click="loadData">
+          <template #icon>
+            <ReloadOutlined />
+          </template>
+        </AButton>
       </template>
-    </ATable>
-  </ACard>
+
+      <AAlert
+        v-if="!globalHealthCheckEnabled"
+        data-testid="upstream-health-check-global-paused"
+        class="mb-4"
+        type="warning"
+        show-icon
+        :title="$gettext('Upstream health checks are globally paused')"
+        :description="$gettext('Per-target selections are preserved. Resume probes from Health Check preferences.')"
+      />
+
+      <ATable
+        :columns="columns"
+        :data-source="enrichedDataSource"
+        :loading="loading"
+        :pagination="false"
+        :scroll="{ x: 1400 }"
+        row-key="socket"
+      >
+        <template #bodyCell="{ column, record }">
+          <template v-if="column.key === 'socket'">
+            <ATag color="default" variant="filled" class="socket-tag">
+              <template #icon>
+                <span v-if="record.type === 'upstream'" class="target-type-icon">U</span>
+                <span v-else class="target-type-icon">P</span>
+              </template>
+              {{ record.socket }}
+            </ATag>
+          </template>
+          <template v-if="column.key === 'enabled'">
+            <ASwitch
+              v-model:checked="record.enabled"
+              :data-testid="`upstream-health-check-${record.socket}`"
+              @change="handleToggleEnabled(record.socket, $event)"
+            />
+          </template>
+        </template>
+      </ATable>
+    </ACard>
+
+    <!-- Upstreams whose servers a discovery plugin keeps in step. -->
+    <div class="mt-4">
+      <UpstreamDiscoveries />
+    </div>
+  </div>
 </template>
 
 <style scoped lang="less">

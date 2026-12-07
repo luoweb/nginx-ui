@@ -2,7 +2,7 @@
 import type { NginxConfigInfo, NginxPerfOpt } from '@/api/ngx'
 import {
   SettingOutlined,
-} from '@ant-design/icons-vue'
+} from '@antdv-next/icons'
 import ngx from '@/api/ngx'
 import PerformanceConfig from './ParamsOpt/PerformanceConfig.vue'
 import ProxyCacheConfig from './ParamsOpt/ProxyCacheConfig.vue'
@@ -71,7 +71,9 @@ async function savePerformanceSettings() {
   loading.value = true
   try {
     const params: NginxPerfOpt = {
-      worker_processes: data.value.process_mode === 'auto' ? 'auto' : data.value.worker_processes.toString(),
+      worker_processes: data.value.process_mode === 'auto'
+        ? 'auto'
+        : data.value.worker_processes.toString(),
       worker_connections: data.value.worker_connections.toString(),
       keepalive_timeout: data.value.keepalive_timeout.toString(),
       gzip: data.value.gzip,
@@ -118,13 +120,28 @@ async function savePerformanceSettings() {
       :ok-button-props="{ loading }"
       @ok="savePerformanceSettings"
     >
-      <ATabs>
-        <ATabPane key="performance" :tab="$gettext('Performance')">
-          <PerformanceConfig v-model="data" />
-        </ATabPane>
-        <ATabPane key="cache" :tab="$gettext('Cache')">
-          <ProxyCacheConfig v-model="data.proxy_cache" />
-        </ATabPane>
+      <ATabs
+        :items="[
+          {
+            key: 'performance',
+            label: $gettext('Performance'),
+          },
+          {
+            key: 'cache',
+            label: $gettext('Cache'),
+          },
+        ]"
+      >
+        <template #contentRender="{ item }">
+          <PerformanceConfig
+            v-if="item.key === 'performance'"
+            v-model="data"
+          />
+          <ProxyCacheConfig
+            v-else
+            v-model="data.proxy_cache"
+          />
+        </template>
       </ATabs>
     </AModal>
   </div>

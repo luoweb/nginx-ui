@@ -13,17 +13,45 @@ The MCP module is divided into two main functional areas:
 
 ## Interface
 
-The MCP interface is accessible through the `/mcp` path and provides streaming via SSE.
+The MCP interface is accessible through `/mcp` using Streamable HTTP. Configure
+clients such as OpenCode with this URL and send JSON-RPC requests using HTTP POST.
+Initialization returns a JSON-RPC response directly, without first opening an SSE
+connection.
+
+For protocol versions that use sessions, initialization returns a `Mcp-Session-Id`
+response header. Include this header on subsequent requests, including GET requests
+that open a server event stream. Clients can also identify Streamable HTTP GET
+requests using the `MCP-Protocol-Version` header.
+
+Legacy HTTP+SSE clients remain supported: a GET to `/mcp` without either header
+opens the legacy SSE stream, which announces `/mcp_message?sessionId=...` as its
+message endpoint. Both transports use the same authentication and tool scopes.
 
 ## Authentication
 
-The MCP interface is authenticated using the `node_secret` query parameter.
+Create a service token in **Preferences > Access Tokens** and grant it the
+smallest MCP scope the client needs:
 
-For example:
+- `mcp:read` permits resources and read-only tools. Stored secrets are hidden:
+  `nginx_config_get` refuses private key files (a `.key` file or any file
+  containing a PEM private key block), and `nginx_config_history` replaces the
+  content of private key revisions with `__NGINX_UI_REDACTED__`.
+- `mcp:write` permits mutating tools and includes MCP read access, including
+  private key material.
 
+Send the token in the `Authorization` header:
+
+```http
+Authorization: Bearer nui_pat_...
 ```
-http://localhost:9000/mcp?node_secret=<your_node_secret>
-```
+
+Tokens are displayed only once. Store them in a secret manager and set an
+expiration date whenever possible. Credentials in URL query parameters are
+rejected to prevent leakage through logs and browser history.
+
+A token is bound to the user who created it. When that user is disabled or
+deleted, its tokens are revoked, and they stay revoked if the account is
+enabled or recovered later: the user has to create new tokens.
 
 ### Resources
 
@@ -40,4 +68,4 @@ MCP is mainly used in the following scenarios:
 1. AI-driven Nginx configuration management
 2. Integration with automated operations tools
 3. Integration of third-party systems with Nginx UI
-4. Providing machine-readable APIs for automation scripts 
+4. Providing machine-readable APIs for automation scripts

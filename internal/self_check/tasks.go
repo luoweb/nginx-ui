@@ -119,6 +119,20 @@ var selfCheckTasks = []*Task{
 var selfCheckTaskMap = orderedmap.NewOrderedMap[string, *Task]()
 
 func Init() {
+	// nginx lives outside this container in both external container and SSH
+	// mode, so both need the shared configuration directory proven, unless
+	// SSH mode reaches the files over SFTP and no shared directory exists.
+	if needsSharedConfigCheck(settings.NginxSettings) {
+		selfCheckTasks = append(selfCheckTasks, &Task{
+			Key:  "Docker-ExternalNginxConfig-Shared",
+			Name: translation.C("External Nginx configuration directory is shared"),
+			Description: translation.C("Check if Nginx UI can write a temporary file to the configured Nginx directory " +
+				"and the external Nginx container can see it at the same path. Docker socket access and ContainerName only route " +
+				"control commands; configuration and log directories must be mounted into both containers at matching paths."),
+			CheckFunc: CheckExternalContainerConfigShared,
+		})
+	}
+
 	if nginx.IsModuleLoaded(nginx.ModuleStream) {
 		selfCheckTasks = append(selfCheckTasks, &Task{
 			Key:  "Directory-Streams",
@@ -164,18 +178,6 @@ func Init() {
 					"Older deployments that persisted /etc/nginx may still have the unfixed version."),
 			CheckFunc: CheckBundledNginxUIConf,
 			FixFunc:   FixBundledNginxUIConf,
-		})
-	}
-
-	if settings.NginxLogSettings.IndexingEnabled {
-		selfCheckTasks = append(selfCheckTasks, &Task{
-			Key:  "GeoLite-DB",
-			Name: translation.C("GeoLite2 database available"),
-			Description: translation.C("Check if the GeoLite2 database is available when log indexing is enabled. " +
-				"The GeoLite2 database is required for geographic IP analysis in log indexing. " +
-				"You can download it from the Preference page or manually place GeoLite2-City.mmdb in the same directory as app.ini"),
-			CheckFunc: CheckGeoLiteDB,
-			FixFunc:   FixGeoLiteDB,
 		})
 	}
 

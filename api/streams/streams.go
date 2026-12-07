@@ -2,8 +2,11 @@ package streams
 
 import (
 	"net/http"
+	"strconv"
 	"time"
 
+	"github.com/0xJacky/Nginx-UI/api"
+	"github.com/0xJacky/Nginx-UI/internal/clustersync"
 	"github.com/0xJacky/Nginx-UI/internal/config"
 	"github.com/0xJacky/Nginx-UI/internal/helper"
 	"github.com/0xJacky/Nginx-UI/internal/nginx"
@@ -94,19 +97,9 @@ func GetStreams(c *gin.Context) {
 	// Get streams with optional filtering
 	var streams []*model.Stream
 	if options.NamespaceID == 0 {
-		// Local tab: no namespace OR deploy_mode='local'
-		localNamespaceIDs := lo.Map(lo.Filter(namespaces, func(item *model.Namespace, _ int) bool {
-			return item.DeployMode == "local"
-		}), func(item *model.Namespace, _ int) uint64 {
-			return item.ID
-		})
-
-		db := cosy.UseDB(c)
-		if len(localNamespaceIDs) > 0 {
-			err = db.Where("namespace_id IS NULL OR namespace_id IN (?)", localNamespaceIDs).Find(&streams).Error
-		} else {
-			err = db.Where("namespace_id IS NULL").Find(&streams).Error
-		}
+		// Local tab: load every record so streams of remote-deploy namespaces
+		// can be recognized and left out; files without a record would be listed.
+		streams, err = s.Find()
 	} else {
 		// Remote tab: specific namespace
 		streams, err = s.Where(s.NamespaceID.Eq(options.NamespaceID)).Find()
@@ -174,9 +167,14 @@ func SaveStream(c *gin.Context) {
 	var json struct {
 		Content     string   `json:"content" binding:"required"`
 		NamespaceID uint64   `json:"namespace_id"`
+		Namespace   string   `json:"namespace"`
 		SyncNodeIDs []uint64 `json:"sync_node_ids"`
 		Overwrite   bool     `json:"overwrite"`
 		PostAction  string   `json:"post_action"`
+		// AllowRestrictedDirectives asks to keep the restricted js_*, perl*
+		// and load_module statements in the content. It is honoured only for
+		// an interactive administrator with a verified two-factor session.
+		AllowRestrictedDirectives bool `json:"allow_restricted_directives"`
 	}
 
 	// Validate input JSON
@@ -185,11 +183,31 @@ func SaveStream(c *gin.Context) {
 	}
 
 	// Save stream configuration using internal logic
-	err := stream.SaveStreamConfig(name, json.Content, json.NamespaceID, json.SyncNodeIDs, json.Overwrite, json.PostAction)
+	// A sync from another node identifies the namespace by name so both sides
+	// group the stream the same way even though their ids differ.
+	namespaceID := json.NamespaceID
+	if json.Namespace != "" {
+		namespaceID = clustersync.ResolveNamespaceIDByName(json.Namespace)
+	}
+
+	// The path is resolved before the save so a rejection can name the file
+	// the restricted directives were found in.
+	path, err := stream.ResolveAvailablePath(name)
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
 	}
+
+	allowRestricted := api.AllowRestrictedDirectives(c, json.AllowRestrictedDirectives)
+
+	err = stream.SaveStreamConfig(c.Request.Context(), name, json.Content, namespaceID, json.SyncNodeIDs, json.Overwrite, json.PostAction,
+		stream.AllowRestrictedDirectives(allowRestricted))
+	if err != nil {
+		api.ConfigSaveError(c, path, json.Content, err)
+		return
+	}
+
+	api.RecordRestrictedDirectiveSave(c, path, json.Content, allowRestricted)
 
 	// Return the updated stream
 	GetStream(c)
@@ -197,7 +215,7 @@ func SaveStream(c *gin.Context) {
 
 func EnableStream(c *gin.Context) {
 	// Enable the stream by creating a symlink in streams-enabled directory
-	err := stream.Enable(helper.UnescapeURL(c.Param("name")))
+	err := stream.Enable(c.Request.Context(), helper.UnescapeURL(c.Param("name")))
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
@@ -210,7 +228,7 @@ func EnableStream(c *gin.Context) {
 
 func DisableStream(c *gin.Context) {
 	// Disable the stream by removing the symlink from streams-enabled directory
-	err := stream.Disable(helper.UnescapeURL(c.Param("name")))
+	err := stream.Disable(c.Request.Context(), helper.UnescapeURL(c.Param("name")))
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
@@ -223,7 +241,7 @@ func DisableStream(c *gin.Context) {
 
 func DeleteStream(c *gin.Context) {
 	// Delete the stream configuration file and its symbolic link if exists
-	err := stream.Delete(helper.UnescapeURL(c.Param("name")))
+	err := stream.Delete(c.Request.Context(), helper.UnescapeURL(c.Param("name")))
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
@@ -245,7 +263,7 @@ func RenameStream(c *gin.Context) {
 	}
 
 	// Rename the stream configuration file
-	err := stream.Rename(oldName, json.NewName)
+	err := stream.Rename(c.Request.Context(), oldName, json.NewName)
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
@@ -259,7 +277,7 @@ func RenameStream(c *gin.Context) {
 func BatchUpdateStreams(c *gin.Context) {
 	cosy.Core[model.Stream](c).SetValidRules(gin.H{
 		"namespace_id": "required",
-	}).SetItemKey("path").
+	}).
 		BeforeExecuteHook(func(ctx *cosy.Ctx[model.Stream]) {
 			effectedPath := make([]string, len(ctx.BatchEffectedIDs))
 			var streams []*model.Stream
@@ -283,6 +301,19 @@ func BatchUpdateStreams(c *gin.Context) {
 				ctx.AbortWithError(err)
 				return
 			}
-			ctx.BatchEffectedIDs = effectedPath
+
+			// The client picks streams by name, but cosy casts every batch id to
+			// the numeric primary key before building "WHERE <key> IN ?", so a
+			// path item key matches no row. Hand it the row ids instead.
+			rows, err := s.Select(s.ID).Where(s.Path.In(effectedPath...)).Find()
+			if err != nil {
+				ctx.AbortWithError(err)
+				return
+			}
+			ids := make([]string, len(rows))
+			for i, row := range rows {
+				ids[i] = strconv.FormatUint(row.ID, 10)
+			}
+			ctx.BatchEffectedIDs = ids
 		}).BatchModify()
 }

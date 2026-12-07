@@ -33,8 +33,10 @@ func newExternalNotify(db *gorm.DB, opts ...gen.DOOption) externalNotify {
 	_externalNotify.UpdatedAt = field.NewTime(tableName, "updated_at")
 	_externalNotify.DeletedAt = field.NewField(tableName, "deleted_at")
 	_externalNotify.Type = field.NewString(tableName, "type")
+	_externalNotify.Description = field.NewString(tableName, "description")
 	_externalNotify.Language = field.NewString(tableName, "language")
 	_externalNotify.Config = field.NewField(tableName, "config")
+	_externalNotify.Levels = field.NewField(tableName, "levels")
 	_externalNotify.Enabled = field.NewBool(tableName, "enabled")
 
 	_externalNotify.fillFieldMap()
@@ -45,15 +47,17 @@ func newExternalNotify(db *gorm.DB, opts ...gen.DOOption) externalNotify {
 type externalNotify struct {
 	externalNotifyDo
 
-	ALL       field.Asterisk
-	ID        field.Uint64
-	CreatedAt field.Time
-	UpdatedAt field.Time
-	DeletedAt field.Field
-	Type      field.String
-	Language  field.String
-	Config    field.Field
-	Enabled   field.Bool
+	ALL         field.Asterisk
+	ID          field.Uint64
+	CreatedAt   field.Time
+	UpdatedAt   field.Time
+	DeletedAt   field.Field
+	Type        field.String
+	Description field.String
+	Language    field.String
+	Config      field.Field
+	Levels      field.Field
+	Enabled     field.Bool
 
 	fieldMap map[string]field.Expr
 }
@@ -75,8 +79,10 @@ func (e *externalNotify) updateTableName(table string) *externalNotify {
 	e.UpdatedAt = field.NewTime(table, "updated_at")
 	e.DeletedAt = field.NewField(table, "deleted_at")
 	e.Type = field.NewString(table, "type")
+	e.Description = field.NewString(table, "description")
 	e.Language = field.NewString(table, "language")
 	e.Config = field.NewField(table, "config")
+	e.Levels = field.NewField(table, "levels")
 	e.Enabled = field.NewBool(table, "enabled")
 
 	e.fillFieldMap()
@@ -94,14 +100,16 @@ func (e *externalNotify) GetFieldByName(fieldName string) (field.OrderExpr, bool
 }
 
 func (e *externalNotify) fillFieldMap() {
-	e.fieldMap = make(map[string]field.Expr, 8)
+	e.fieldMap = make(map[string]field.Expr, 10)
 	e.fieldMap["id"] = e.ID
 	e.fieldMap["created_at"] = e.CreatedAt
 	e.fieldMap["updated_at"] = e.UpdatedAt
 	e.fieldMap["deleted_at"] = e.DeletedAt
 	e.fieldMap["type"] = e.Type
+	e.fieldMap["description"] = e.Description
 	e.fieldMap["language"] = e.Language
 	e.fieldMap["config"] = e.Config
+	e.fieldMap["levels"] = e.Levels
 	e.fieldMap["enabled"] = e.Enabled
 }
 

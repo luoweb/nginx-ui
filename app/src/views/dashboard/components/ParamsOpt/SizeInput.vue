@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import type { SelectProps } from 'antdv-next'
+
 const modelValue = defineModel<string>()
 
-const sizeUnitOptions = [
+const sizeUnitOptions: SelectProps['options'] = [
   { value: 'k', label: 'K' },
   { value: 'm', label: 'M' },
   { value: 'g', label: 'G' },
@@ -16,10 +18,11 @@ watch(modelValue, val => {
     unitValue.value = 'm'
     return
   }
-  const match = val.match(/^(\d+)([kmg])$/)
+  // nginx size suffixes are case-insensitive, so accept both 50M and 50m
+  const match = val.match(/^(\d+)([kmg])$/i)
   if (match) {
     numberValue.value = Number.parseInt(match[1])
-    unitValue.value = match[2]
+    unitValue.value = match[2].toLowerCase()
   }
 }, { immediate: true })
 
@@ -29,16 +32,12 @@ watch(() => [numberValue.value, unitValue.value], () => {
 </script>
 
 <template>
-  <AInputGroup compact>
+  <ASpaceCompact>
     <AInputNumber
       v-model:value="numberValue"
       :step="1"
       class="w-30"
     />
-    <ASelect v-model:value="unitValue" class="w-15">
-      <ASelectOption v-for="unit in sizeUnitOptions" :key="unit.value" :value="unit.value">
-        {{ unit.label }}
-      </ASelectOption>
-    </ASelect>
-  </AInputGroup>
+    <ASelect v-model:value="unitValue" :options="sizeUnitOptions" class="w-15" />
+  </ASpaceCompact>
 </template>

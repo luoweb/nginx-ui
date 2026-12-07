@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import type { SelectProps } from 'antdv-next'
 import type { Ref } from 'vue'
 import type { AutoCertOptions } from '@/api/auto_cert'
 import type { SelfSignedCertPayload } from '@/api/cert'
 import cert from '@/api/cert'
 import AutoCertForm from '@/components/AutoCertForm'
 import StringListInput from '@/components/StringListInput'
-import { PrivateKeyTypeEnum } from '@/constants'
+import { DefaultAutoCertKeyType, PrivateKeyTypeEnum } from '@/constants'
 import ObtainCertLive from '@/views/site/site_edit/components/Cert/ObtainCertLive.vue'
 import SelfSignedCertFields from './SelfSignedCertFields.vue'
 
@@ -23,8 +24,24 @@ const data = ref({}) as Ref<AutoCertOptions>
 const domain = ref('')
 const certType = ref<CertType>('wildcard')
 const customDomains = ref<string[]>([''])
-const errored = ref(false)
 const selfSignedLoading = ref(false)
+const modalVisible = ref(false)
+const modalClosable = ref(true)
+
+const certTypeOptions = computed<SelectProps['options']>(() => [
+  {
+    value: 'wildcard',
+    label: $gettext('Wildcard Certificate'),
+  },
+  {
+    value: 'custom',
+    label: $gettext('Custom Domains Certificate'),
+  },
+  {
+    value: 'self_signed',
+    label: $gettext('Self-signed Certificate'),
+  },
+])
 
 function emptySelfSignedPayload(): SelfSignedCertPayload {
   return {
@@ -39,17 +56,23 @@ function emptySelfSignedPayload(): SelfSignedCertPayload {
 
 const selfSignedPayload = ref<SelfSignedCertPayload>(emptySelfSignedPayload())
 
+function closeModal() {
+  visible.value = false
+  modalVisible.value = false
+  modalClosable.value = true
+  step.value = 0
+}
+
 function open() {
   visible.value = true
   step.value = 0
   data.value = {
     challenge_method: 'dns01',
-    key_type: 'P256',
+    key_type: DefaultAutoCertKeyType,
   } as AutoCertOptions
   domain.value = ''
   certType.value = 'wildcard'
   customDomains.value = ['']
-  errored.value = false
   selfSignedPayload.value = emptySelfSignedPayload()
 }
 
@@ -57,10 +80,11 @@ defineExpose({
   open,
 })
 
-const modalVisible = ref(false)
-const modalClosable = ref(true)
-
 const refObtainCertLive = useTemplateRef('refObtainCertLive')
+const refAutoCertForm = useTemplateRef('refAutoCertForm')
+
+const isWildcard = computed(() => certType.value === 'wildcard'
+  || customDomains.value.some(d => d.trim().startsWith('*.')))
 
 const computedDomain = computed(() => {
   return `*.${domain.value}`
@@ -85,7 +109,10 @@ const computedMainDomain = computed(() => {
 })
 
 function issueCert() {
-  if (!data.value.dns_credential_id) {
+  if (refAutoCertForm.value?.dns01Blocked)
+    return
+
+  if (data.value.challenge_method === 'dns01' && !data.value.dns_credential_id) {
     message.error($gettext('Please select a DNS credential'))
     return
   }
@@ -98,7 +125,6 @@ function issueCert() {
     }
   }
 
-  errored.value = false
   step.value = 1
   modalVisible.value = true
 
@@ -110,8 +136,11 @@ function issueCert() {
       message.success($gettext('Issued successfully'))
       emit('issued')
     })
-    .catch(() => {
-      errored.value = true
+    .catch((error: unknown) => {
+      const detail = error instanceof Error
+        ? error.message
+        : String(error)
+      message.error(detail || $gettext('Fail to obtain certificate'))
     })
 }
 
@@ -157,35 +186,32 @@ async function submitSelfSigned() {
       v-model:open="visible"
       :mask="false"
       :title="$gettext('Issue Certificate')"
-      destroy-on-close
+      :width="640"
+      destroy-on-hidden
       :footer="null"
       :mask-closable="modalClosable"
       :closable="modalClosable"
       force-render
+      @cancel="closeModal"
     >
       <template v-if="step === 0">
         <AForm layout="vertical">
           <AFormItem :label="$gettext('Certificate Type')">
-            <ASelect v-model:value="certType">
-              <ASelectOption value="wildcard">
-                {{ $gettext('Wildcard Certificate') }}
-              </ASelectOption>
-              <ASelectOption value="custom">
-                {{ $gettext('Custom Domains Certificate') }}
-              </ASelectOption>
-              <ASelectOption value="self_signed">
-                {{ $gettext('Self-signed Certificate') }}
-              </ASelectOption>
-            </ASelect>
+            <ASelect
+              v-model:value="certType"
+              :options="certTypeOptions"
+            />
           </AFormItem>
 
           <template v-if="certType === 'wildcard'">
             <AFormItem :label="$gettext('Domain')">
-              <AInput
-                v-model:value="domain"
-                addon-before="*."
-                :placeholder="$gettext('Enter your domain')"
-              />
+              <ASpaceCompact block>
+                <ASpaceAddon>*.</ASpaceAddon>
+                <AInput
+                  v-model:value="domain"
+                  :placeholder="$gettext('Enter your domain')"
+                />
+              </ASpaceCompact>
             </AFormItem>
           </template>
 
@@ -197,7 +223,7 @@ async function submitSelfSigned() {
                 :add-button-text="$gettext('Add Domain')"
               />
               <AAlert
-                :message="$gettext('All selected subdomains must belong to the same DNS Provider, otherwise the certificate application will fail.')"
+                :title="$gettext('All selected subdomains must belong to the same DNS Provider, otherwise the certificate application will fail.')"
                 type="info"
                 show-icon
                 banner
@@ -209,15 +235,16 @@ async function submitSelfSigned() {
 
         <template v-if="certType !== 'self_signed'">
           <AutoCertForm
+            ref="refAutoCertForm"
             v-model:options="data"
-            style="max-width: 600px"
+            :wildcard="isWildcard"
             hide-note
-            force-dns-challenge
           />
 
-          <div class="flex justify-end">
+          <div class="mt-4 flex justify-end">
             <AButton
               type="primary"
+              :disabled="refAutoCertForm?.dns01Blocked"
               @click="issueCert"
             >
               {{ $gettext('Next') }}
@@ -246,19 +273,8 @@ async function submitSelfSigned() {
         v-model:modal-closable="modalClosable"
         v-model:modal-visible="modalVisible"
         :options="data"
+        @retry="issueCert"
       />
-
-      <div
-        v-if="step === 1 && errored"
-        class="flex justify-end mt-4"
-      >
-        <AButton
-          type="primary"
-          @click="issueCert"
-        >
-          {{ $gettext('Retry') }}
-        </AButton>
-      </div>
     </AModal>
   </div>
 </template>

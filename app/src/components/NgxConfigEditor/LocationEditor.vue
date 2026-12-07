@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import type { NgxLocation } from '@/api/ngx'
-import { CopyOutlined, DeleteOutlined, HolderOutlined } from '@ant-design/icons-vue'
-import { cloneDeep } from 'lodash'
+import { CopyOutlined, DeleteOutlined, HolderOutlined } from '@antdv-next/icons'
 import Draggable from 'vuedraggable'
 import CodeEditor from '@/components/CodeEditor'
+import { useManagedUpstreams } from '@/composables/useManagedUpstreams'
+import { appendLocation, duplicateLocation, removeLocation } from './locationList'
+import { getProxyPassUpstream, setProxyPassUpstream } from './proxyPassUpstream'
 
 defineProps<{
   readonly?: boolean
 }>()
 
 const locations = defineModel<NgxLocation[]>('locations', {
-  default: reactive([]),
+  default: () => [],
 })
 
 const locationKeys = new WeakMap<NgxLocation, string>()
@@ -24,6 +26,19 @@ const location = reactive({
 
 const adding = ref(false)
 
+// Upstream groups managed from the Upstream page; a location can proxy to one
+// by name instead of repeating the backend addresses in every site.
+const { options: upstreamOptions, names: upstreamNames } = useManagedUpstreams()
+
+function locationUpstream(loc: { content: string }) {
+  return getProxyPassUpstream(loc.content ?? '', upstreamNames.value)
+}
+
+function setLocationUpstream(loc: { content: string }, name: unknown) {
+  if (typeof name === 'string' && name)
+    loc.content = setProxyPassUpstream(loc.content ?? '', name)
+}
+
 function add() {
   adding.value = true
   location.comments = ''
@@ -31,21 +46,19 @@ function add() {
   location.content = ''
 }
 
+// Assign new lists instead of mutating in place: a server without locations
+// arrives as null/undefined, and a push would never reach the site config.
 function save() {
   adding.value = false
-  locations.value.push({
-    ...location,
-  })
+  locations.value = appendLocation(locations.value, { ...location })
 }
 
 function remove(index: number) {
-  locations.value.splice(index, 1)
+  locations.value = removeLocation(locations.value, index)
 }
 
 function duplicate(index: number) {
-  const loc = locations.value[index]
-
-  locations.value.splice(index, 0, cloneDeep(loc))
+  locations.value = duplicateLocation(locations.value, index)
 }
 
 function getLocationKey(location: NgxLocation) {
@@ -55,6 +68,53 @@ function getLocationKey(location: NgxLocation) {
     locationKeys.set(location, key)
   }
   return key
+}
+
+const Space = resolveComponent('ASpace')
+const Button = resolveComponent('AButton')
+const Popconfirm = resolveComponent('APopconfirm')
+
+function getLocationExtra(index: number) {
+  return h(
+    Space,
+    {},
+    {
+      default: () => [
+        h(
+          Button,
+          {
+            type: 'text',
+            size: 'small',
+            onClick: () => duplicate(index),
+          },
+          {
+            icon: () => h(CopyOutlined, { style: 'font-size: 14px;' }),
+          },
+        ),
+        h(
+          Popconfirm,
+          {
+            title: $gettext('Are you sure you want to remove this location?'),
+            okText: $gettext('Yes'),
+            cancelText: $gettext('No'),
+            onConfirm: () => remove(index),
+          },
+          {
+            default: () => h(
+              Button,
+              {
+                type: 'text',
+                size: 'small',
+              },
+              {
+                icon: () => h(DeleteOutlined, { style: 'font-size: 14px;' }),
+              },
+            ),
+          },
+        ),
+      ],
+    },
+  )
 }
 </script>
 
@@ -74,55 +134,50 @@ function getLocationKey(location: NgxLocation) {
         <ACollapse
           :bordered="false"
           collapsible="header"
+          :items="[{
+            key: getLocationKey(v),
+            style: { border: '0' },
+            extra: !readonly ? getLocationExtra(index) : undefined,
+          }]"
+          :styles="{
+            root: { margin: '10px 0' },
+            header: { alignItems: 'center' },
+            title: { maxWidth: 'calc(90% - 56px)' },
+          }"
         >
-          <ACollapsePanel>
-            <template #header>
-              <HolderOutlined />
-              {{ $gettext('Location') }}
-              {{ v.path }}
-            </template>
-            <template
-              v-if="!readonly"
-              #extra
-            >
-              <ASpace>
-                <AButton
-                  type="text"
-                  size="small"
-                  @click="() => duplicate(index)"
-                >
-                  <template #icon>
-                    <CopyOutlined style="font-size: 14px;" />
-                  </template>
-                </AButton>
-                <APopconfirm
-                  :title="$gettext('Are you sure you want to remove this location?')"
-                  :ok-text="$gettext('Yes')"
-                  :cancel-text="$gettext('No')"
-                  @confirm="remove(index)"
-                >
-                  <AButton
-                    type="text"
-                    size="small"
-                  >
-                    <template #icon>
-                      <DeleteOutlined style="font-size: 14px;" />
-                    </template>
-                  </AButton>
-                </APopconfirm>
-              </ASpace>
-            </template>
+          <template #labelRender>
+            <HolderOutlined />
+            {{ $gettext('Location') }}
+            {{ v.path }}
+            <slot name="label-extra" :location="v" :index="index" />
+          </template>
+          <template #contentRender>
             <AForm layout="vertical">
               <AFormItem :label="$gettext('Comments')">
                 <ATextarea
                   v-model:value="v.comments"
-                  :bordered="false"
+                  variant="borderless"
                 />
               </AFormItem>
               <AFormItem :label="$gettext('Path')">
-                <AInput
-                  v-model:value="v.path"
-                  addon-before="location"
+                <ASpaceCompact block>
+                  <ASpaceAddon>location</ASpaceAddon>
+                  <AInput v-model:value="v.path" />
+                </ASpaceCompact>
+              </AFormItem>
+              <slot name="form-extra" :location="v" :index="index" />
+              <AFormItem
+                v-if="upstreamOptions.length > 0 && !readonly"
+                :label="$gettext('Proxy to upstream')"
+                :extra="$gettext('Sets proxy_pass to the selected upstream group; its servers are managed on the Upstream page.')"
+              >
+                <ASelect
+                  class="w-full max-w-100"
+                  :value="locationUpstream(v)"
+                  :options="upstreamOptions"
+                  :placeholder="$gettext('Select an upstream')"
+                  data-testid="location-upstream-select"
+                  @change="name => setLocationUpstream(v, name)"
                 />
               </AFormItem>
               <AFormItem :label="$gettext('Content')">
@@ -133,7 +188,7 @@ function getLocationKey(location: NgxLocation) {
                 />
               </AFormItem>
             </AForm>
-          </ACollapsePanel>
+          </template>
         </ACollapse>
       </template>
     </Draggable>
@@ -148,9 +203,21 @@ function getLocationKey(location: NgxLocation) {
           <ATextarea v-model:value="location.comments" />
         </AFormItem>
         <AFormItem :label="$gettext('Path')">
-          <AInput
-            v-model:value="location.path"
-            addon-before="location"
+          <ASpaceCompact block>
+            <ASpaceAddon>location</ASpaceAddon>
+            <AInput v-model:value="location.path" />
+          </ASpaceCompact>
+        </AFormItem>
+        <AFormItem
+          v-if="upstreamOptions.length > 0"
+          :label="$gettext('Proxy to upstream')"
+        >
+          <ASelect
+            class="w-full max-w-100"
+            :value="locationUpstream(location)"
+            :options="upstreamOptions"
+            :placeholder="$gettext('Select an upstream')"
+            @change="name => setLocationUpstream(location, name)"
           />
         </AFormItem>
         <AFormItem :label="$gettext('Content')">
@@ -172,21 +239,3 @@ function getLocationKey(location: NgxLocation) {
     </div>
   </div>
 </template>
-
-<style lang="less" scoped>
-.ant-collapse {
-  margin: 10px 0;
-}
-
-.ant-collapse-item {
-  border: 0 !important;
-}
-
-.ant-collapse-header {
-  align-items: center;
-}
-
-:deep(.ant-collapse-header-text) {
-  max-width: calc(90% - 56px);
-}
-</style>

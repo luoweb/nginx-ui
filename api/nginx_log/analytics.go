@@ -2,15 +2,25 @@ package nginx_log
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/0xJacky/Nginx-UI/internal/nginx_log/parser"
+
+	"github.com/0xJacky/Nginx-UI/internal/nginx_log/logstore"
+
+	"github.com/0xJacky/Nginx-UI/internal/helper"
 	"github.com/0xJacky/Nginx-UI/internal/nginx"
 	"github.com/0xJacky/Nginx-UI/internal/nginx_log"
 	"github.com/0xJacky/Nginx-UI/internal/nginx_log/analytics"
 	"github.com/0xJacky/Nginx-UI/internal/nginx_log/searcher"
+	"github.com/0xJacky/Nginx-UI/internal/nginx_log/utils"
+	nginxLogUtils "github.com/0xJacky/Nginx-UI/internal/nginx_log/utils"
+	nginxSettings "github.com/0xJacky/Nginx-UI/settings"
 	"github.com/gin-gonic/gin"
 	"github.com/uozi-tech/cosy"
 	"github.com/uozi-tech/cosy/logger"
@@ -26,6 +36,28 @@ type GeoDataItem struct {
 	Name    string  `json:"name"`
 	Value   int     `json:"value"`
 	Percent float64 `json:"percent"`
+}
+
+type ChinaCityMapResponse struct {
+	Data           []GeoDataItem `json:"data"`
+	TopData        []GeoDataItem `json:"top_data,omitempty"`
+	CustomMMDBMode bool          `json:"custom_mmdb_mode"`
+}
+
+// decodeAndValidateLogPath normalizes user input before it can be used in any
+// path-related operation.
+func decodeAndValidateLogPath(rawPath string) (string, error) {
+	if rawPath == "" {
+		return "", nil
+	}
+
+	decodedPath, _ := helper.DecodePathParam(rawPath)
+	normalizedPath := filepath.Clean(decodedPath)
+	if !nginxLogUtils.IsValidLogPath(normalizedPath) {
+		return "", fmt.Errorf("log path is not under whitelist")
+	}
+
+	return normalizedPath, nil
 }
 
 // AnalyticsRequest represents the request for log analytics
@@ -51,6 +83,8 @@ type AdvancedSearchRequest struct {
 	Browser   string `json:"browser" form:"browser"`
 	OS        string `json:"os" form:"os"`
 	Device    string `json:"device" form:"device"`
+	// Level filters error log entries by severity, comma separated.
+	Level     string `json:"level" form:"level"`
 	Limit     int    `json:"limit" form:"limit"`
 	Offset    int    `json:"offset" form:"offset"`
 	SortBy    string `json:"sort_by" form:"sort_by"`
@@ -64,6 +98,10 @@ type SummaryStats struct {
 	TotalTraffic    int64   `json:"total_traffic"`
 	UniquePages     int     `json:"unique_pages"`
 	AvgTrafficPerPV float64 `json:"avg_traffic_per_pv"`
+
+	// TrafficApproximate reports that the traffic figures were extrapolated
+	// because the match set was larger than the stats scan budget.
+	TrafficApproximate bool `json:"traffic_approximate"`
 }
 
 type AdvancedSearchResponseAPI struct {
@@ -72,6 +110,9 @@ type AdvancedSearchResponseAPI struct {
 	Took    int64                    `json:"took"` // Milliseconds
 	Query   string                   `json:"query"`
 	Summary SummaryStats             `json:"summary"`
+	// QueryWarnings lists parts of the query that looked like a filter but
+	// were searched as text.
+	QueryWarnings []logstore.SyntaxWarning `json:"query_warnings,omitempty"`
 }
 
 // PreflightResponse represents the response for preflight query
@@ -88,6 +129,15 @@ func GetLogAnalytics(c *gin.Context) {
 	if analyticsService == nil {
 		cosy.ErrHandler(c, nginx_log.ErrModernAnalyticsNotAvailable)
 		return
+	}
+
+	if req.Path != "" {
+		decodedPath, err := decodeAndValidateLogPath(req.Path)
+		if err != nil {
+			cosy.ErrHandler(c, err)
+			return
+		}
+		req.Path = decodedPath
 	}
 
 	// Validate log path
@@ -127,8 +177,9 @@ func GetLogAnalytics(c *gin.Context) {
 
 // GetLogPreflight returns the preflight status for log indexing
 func GetLogPreflight(c *gin.Context) {
-	// Get optional log path parameter
-	logPath := c.Query("log_path")
+	// Get optional log path parameter. Decoded before use: the value may arrive
+	// base64url-encoded so that a WAF does not read it as a traversal attempt.
+	logPath, _ := helper.DecodePathParam(c.Query("log_path"))
 
 	// Create preflight service and perform check
 	preflightService := nginx_log.NewPreflight()
@@ -177,6 +228,95 @@ func splitCommaSeparated(value string) []string {
 	return result
 }
 
+func toOptionalString(value interface{}) string {
+	s, ok := value.(string)
+	if !ok {
+		return ""
+	}
+
+	return strings.TrimSpace(s)
+}
+
+func isChineseLanguageRequest(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+
+	for _, header := range []string{"Accept-Language", "X-Language", "X-Locale"} {
+		value := strings.ToLower(strings.TrimSpace(c.GetHeader(header)))
+		if value == "" {
+			continue
+		}
+		if strings.HasPrefix(value, "zh") || strings.Contains(value, "zh-") || strings.Contains(value, "zh_") {
+			return true
+		}
+	}
+
+	return false
+}
+
+func displayCountryName(regionCode string, countryNameZH string, useChineseName bool) string {
+	code := strings.TrimSpace(regionCode)
+	if !useChineseName {
+		return code
+	}
+
+	if cnName := strings.TrimSpace(countryNameZH); cnName != "" {
+		return cnName
+	}
+
+	if code == "CN" {
+		return "中国"
+	}
+
+	return code
+}
+
+func buildStructuredIPLocationLabel(entry map[string]interface{}, useChineseName bool) string {
+	baseParts := make([]string, 0, 3)
+	if regionCode := displayCountryName(
+		toOptionalString(entry["region_code"]),
+		toOptionalString(entry["country_name_zh"]),
+		useChineseName,
+	); regionCode != "" {
+		baseParts = append(baseParts, regionCode)
+	}
+	if province := toOptionalString(entry["province"]); province != "" {
+		baseParts = append(baseParts, province)
+	}
+	if city := toOptionalString(entry["city"]); city != "" {
+		baseParts = append(baseParts, city)
+	}
+
+	customParts := make([]string, 0, 4)
+	for _, key := range []string{"c1", "c2", "c3", "c4"} {
+		if value := toOptionalString(entry[key]); value != "" {
+			customParts = append(customParts, value)
+		}
+	}
+
+	baseLabel := strings.Join(baseParts, " · ")
+	if len(customParts) == 0 {
+		return baseLabel
+	}
+
+	customLabel := strings.Join(customParts, " · ")
+	if baseLabel == "" {
+		return customLabel
+	}
+
+	return baseLabel + " · " + customLabel
+}
+
+func enrichEntryWithIPLocationLabel(entry map[string]interface{}, useChineseName bool) map[string]interface{} {
+	if entry == nil {
+		return entry
+	}
+
+	entry["ip_location_label"] = buildStructuredIPLocationLabel(entry, useChineseName)
+	return entry
+}
+
 // AdvancedSearchLogs provides advanced search capabilities for logs
 func AdvancedSearchLogs(c *gin.Context) {
 	var req AdvancedSearchRequest
@@ -196,18 +336,30 @@ func AdvancedSearchLogs(c *gin.Context) {
 		return
 	}
 
+	rawLogPath := req.LogPath
+	safeLogPath := ""
+
+	if rawLogPath != "" {
+		decodedPath, err := decodeAndValidateLogPath(rawLogPath)
+		if err != nil {
+			cosy.ErrHandler(c, err)
+			return
+		}
+		safeLogPath = decodedPath
+	}
+
 	// Use default access log path if LogPath is empty
-	if req.LogPath == "" {
+	if safeLogPath == "" {
 		defaultLogPath := nginx.GetAccessLogPath()
 		if defaultLogPath != "" {
-			req.LogPath = defaultLogPath
-			logger.Debugf("Using default access log path for search: %s", req.LogPath)
+			safeLogPath = defaultLogPath
+			logger.Debugf("Using default access log path for search: %s", safeLogPath)
 		}
 	}
 
 	// Validate log path if provided
-	if req.LogPath != "" {
-		if err := analyticsService.ValidateLogPath(req.LogPath); err != nil {
+	if safeLogPath != "" {
+		if err := analyticsService.ValidateLogPath(safeLogPath); err != nil {
 			cosy.ErrHandler(c, err)
 			return
 		}
@@ -226,6 +378,7 @@ func AdvancedSearchLogs(c *gin.Context) {
 		IncludeFacets:       true,                         // Re-enable facets for accurate summary stats
 		FacetFields:         []string{"ip", "path_exact"}, // For UV and Unique Pages
 		FacetSize:           10000,                        // Balanced: large enough for most cases, but not excessive
+		IncludeStats:        true,                         // Traffic totals for the whole match set, not just this page
 	}
 
 	// If no sorting is specified, default to sorting by timestamp descending.
@@ -235,17 +388,18 @@ func AdvancedSearchLogs(c *gin.Context) {
 	}
 
 	// Expand the base log path to all physical files in the group using filesystem globbing.
-	if req.LogPath != "" {
-		logPaths, err := nginx_log.ExpandLogGroupPath(req.LogPath)
+	if safeLogPath != "" {
+		// lgtm[go/path-injection]
+		logPaths, err := nginx_log.ExpandLogGroupPath(safeLogPath)
 		if err != nil {
-			logger.Warnf("Could not expand log group path %s: %v", req.LogPath, err)
+			logger.Warnf("Could not expand log group path %s: %v", safeLogPath, err)
 			// Fallback to using the raw path when expansion fails
-			searchReq.LogPaths = []string{req.LogPath}
+			searchReq.LogPaths = []string{safeLogPath}
 		} else if len(logPaths) == 0 {
 			// ExpandLogGroupPath succeeded but returned empty slice (file doesn't exist on filesystem)
 			// Still search for historical indexed data using the requested path
-			logger.Debugf("Log file %s does not exist on filesystem, but searching for historical indexed data", req.LogPath)
-			searchReq.LogPaths = []string{req.LogPath}
+			logger.Debugf("Log file %s does not exist on filesystem, but searching for historical indexed data", safeLogPath)
+			searchReq.LogPaths = []string{safeLogPath}
 		} else {
 			searchReq.LogPaths = logPaths
 		}
@@ -289,6 +443,9 @@ func AdvancedSearchLogs(c *gin.Context) {
 	if req.OS != "" {
 		searchReq.OSs = splitCommaSeparated(req.OS)
 	}
+	if req.Level != "" {
+		searchReq.Levels = splitCommaSeparated(strings.ToLower(req.Level))
+	}
 	if req.Device != "" {
 		searchReq.Devices = splitCommaSeparated(req.Device)
 	}
@@ -305,17 +462,14 @@ func AdvancedSearchLogs(c *gin.Context) {
 		cosy.ErrHandler(c, err)
 		return
 	}
+	useChineseName := isChineseLanguageRequest(c)
 
 	// --- Transform the searcher result to the API response structure ---
 
 	// 1. Extract entries from hits
 	entries := make([]map[string]interface{}, len(result.Hits))
-	var totalTraffic int64 // Total traffic is for the entire result set, must be calculated separately if needed.
 	for i, hit := range result.Hits {
-		entries[i] = hit.Fields
-		if bytesSent, ok := hit.Fields["bytes_sent"].(float64); ok {
-			totalTraffic += int64(bytesSent)
-		}
+		entries[i] = enrichErrorLogEntry(enrichEntryWithIPLocationLabel(hit.Fields, useChineseName))
 	}
 
 	// 2. Calculate summary stats from the overall results using Counter for accuracy
@@ -350,25 +504,25 @@ func AdvancedSearchLogs(c *gin.Context) {
 		}
 	}
 
-	// Note: TotalTraffic is not available for the whole result set without a separate query.
-	// We will approximate it based on the current page's average for now.
-	var avgBytesOnPage float64
-	if len(result.Hits) > 0 {
-		avgBytesOnPage = float64(totalTraffic) / float64(len(result.Hits))
-	}
-	approximatedTotalTraffic := int64(avgBytesOnPage * float64(pv))
-
+	// Traffic totals come from the stats aggregation, which scans the whole
+	// match set (or a bounded prefix of it, in which case it says so) rather
+	// than extrapolating from the current page.
+	var totalTraffic int64
 	var avgTraffic float64
-	if pv > 0 {
-		avgTraffic = float64(approximatedTotalTraffic) / float64(pv)
+	var trafficApproximate bool
+	if result.Stats != nil {
+		totalTraffic = result.Stats.TotalBytes
+		avgTraffic = result.Stats.AvgBytes
+		trafficApproximate = result.Stats.Approximate
 	}
 
 	summary := SummaryStats{
-		UV:              uv,
-		PV:              pv,
-		TotalTraffic:    approximatedTotalTraffic,
-		UniquePages:     uniquePages,
-		AvgTrafficPerPV: avgTraffic,
+		UV:                 uv,
+		PV:                 pv,
+		TotalTraffic:       totalTraffic,
+		UniquePages:        uniquePages,
+		AvgTrafficPerPV:    avgTraffic,
+		TrafficApproximate: trafficApproximate,
 	}
 
 	// 3. Assemble the final response
@@ -378,6 +532,8 @@ func AdvancedSearchLogs(c *gin.Context) {
 		Took:    result.Duration.Milliseconds(),
 		Query:   req.Query,
 		Summary: summary,
+
+		QueryWarnings: result.QueryWarnings,
 	}
 
 	c.JSON(http.StatusOK, apiResponse)
@@ -391,9 +547,12 @@ func GetLogEntries(c *gin.Context) {
 		Tail  bool   `json:"tail" form:"tail"` // Get latest entries
 	}
 
-	if !cosy.BindAndValid(c, &req) {
+	if err := c.ShouldBindQuery(&req); err != nil {
+		cosy.ErrHandler(c, err)
 		return
 	}
+
+	req.Path, _ = helper.DecodePathParam(req.Path)
 
 	searcherService := nginx_log.GetSearcher()
 	if searcherService == nil {
@@ -441,11 +600,12 @@ func GetLogEntries(c *gin.Context) {
 		cosy.ErrHandler(c, err)
 		return
 	}
+	useChineseName := isChineseLanguageRequest(c)
 
 	// Convert search hits to simple entries format
 	var entries []map[string]interface{}
 	for _, hit := range result.Hits {
-		entries = append(entries, hit.Fields)
+		entries = append(entries, enrichEntryWithIPLocationLabel(hit.Fields, useChineseName))
 	}
 
 	c.JSON(http.StatusOK, AnalyticsResponse{
@@ -459,6 +619,17 @@ type DashboardRequest struct {
 	LogPath   string `json:"log_path" form:"log_path"`
 	StartDate string `json:"start_date" form:"start_date"` // Format: 2006-01-02
 	EndDate   string `json:"end_date" form:"end_date"`     // Format: 2006-01-02
+	// Timezone is the IANA zone the dates are local to. Empty reads them as UTC.
+	Timezone string `json:"timezone" form:"timezone"`
+}
+
+func bindDashboardRequest(c *gin.Context) (DashboardRequest, bool) {
+	var payload DashboardRequest
+	if !cosy.BindAndValid(c, &payload) {
+		return DashboardRequest{}, false
+	}
+
+	return payload, true
 }
 
 // HourlyStats represents hourly UV/PV statistics
@@ -516,24 +687,29 @@ type DashboardResponse struct {
 	Summary          struct {
 		TotalUV         int     `json:"total_uv"`          // Total unique visitors
 		TotalPV         int     `json:"total_pv"`          // Total page views
+		TotalTraffic    int64   `json:"total_traffic"`     // Total bytes sent
 		AvgDailyUV      float64 `json:"avg_daily_uv"`      // Average daily UV
 		AvgDailyPV      float64 `json:"avg_daily_pv"`      // Average daily PV
 		PeakHour        int     `json:"peak_hour"`         // Peak traffic hour (0-23)
 		PeakHourTraffic int     `json:"peak_hour_traffic"` // Peak hour PV count
+		AvgQPS          float64 `json:"avg_qps"`           // Requests per second across the range
+		PeakQPS         float64 `json:"peak_qps"`          // Busiest minute expressed per second
 	} `json:"summary"`
 }
 
 // GetDashboardAnalytics provides comprehensive dashboard analytics from modern analytics service
 func GetDashboardAnalytics(c *gin.Context) {
-	var req DashboardRequest
-
 	// Parse JSON body for POST request
-	if err := c.ShouldBindJSON(&req); err != nil {
-		cosy.ErrHandler(c, err)
+	// The previous direct binding path was flagged by security scans as
+	// "Uncontrolled data used in path expression".
+	// Use cosy.BindAndValid for consistent bind+validation handling before
+	// path-related fields are normalized and whitelist-validated.
+	req, ok := bindDashboardRequest(c)
+	if !ok {
 		return
 	}
 
-	logger.Debugf("Dashboard API received log_path: '%s', start_date: '%s', end_date: '%s'", req.LogPath, req.StartDate, req.EndDate)
+	logger.Debugf("Dashboard API received log_path: '%s', start_date: '%s', end_date: '%s', timezone: '%s'", req.LogPath, req.StartDate, req.EndDate, req.Timezone)
 
 	analyticsService := nginx_log.GetAnalytics()
 	if analyticsService == nil {
@@ -541,69 +717,64 @@ func GetDashboardAnalytics(c *gin.Context) {
 		return
 	}
 
+	rawLogPath := req.LogPath
+	safeLogPath := ""
+
+	if rawLogPath != "" {
+		decodedPath, err := decodeAndValidateLogPath(rawLogPath)
+		if err != nil {
+			cosy.ErrHandler(c, err)
+			return
+		}
+		safeLogPath = decodedPath
+	}
+
 	// Use default access log path if LogPath is empty
-	if req.LogPath == "" {
+	if safeLogPath == "" {
 		defaultLogPath := nginx.GetAccessLogPath()
 		if defaultLogPath != "" {
-			req.LogPath = defaultLogPath
-			logger.Debugf("Using default access log path: %s", req.LogPath)
+			safeLogPath = defaultLogPath
+			logger.Debugf("Using default access log path: %s", safeLogPath)
 		}
 	}
 
 	// Validate log path if provided
-	if req.LogPath != "" {
-		if err := analyticsService.ValidateLogPath(req.LogPath); err != nil {
+	if safeLogPath != "" {
+		if err := analyticsService.ValidateLogPath(safeLogPath); err != nil {
 			cosy.ErrHandler(c, err)
 			return
 		}
 	}
 
-	// Parse and validate date strings
-	var startTime, endTime time.Time
-	var err error
-
-	if req.StartDate != "" {
-		startTime, err = time.Parse("2006-01-02", req.StartDate)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, ErrorResponse{Error: "Invalid start_date format, expected YYYY-MM-DD: " + err.Error()})
-			return
-		}
-		// Convert to UTC for consistent processing
-		startTime = startTime.UTC()
+	if rejectErrorLog(c, safeLogPath) {
+		return
 	}
 
-	if req.EndDate != "" {
-		endTime, err = time.Parse("2006-01-02", req.EndDate)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, ErrorResponse{Error: "Invalid end_date format, expected YYYY-MM-DD: " + err.Error()})
-			return
-		}
-		// Set end time to end of day and convert to UTC
-		endTime = endTime.Add(23*time.Hour + 59*time.Minute + 59*time.Second).UTC()
+	window, err := resolveDashboardRange(req, time.Now())
+	if err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
 	}
-
-	// Set default time range if not provided (last 30 days)
-	if startTime.IsZero() || endTime.IsZero() {
-		endTime = time.Now()
-		startTime = endTime.AddDate(0, 0, -30) // 30 days ago
-	}
+	startTime, endTime := window.Start, window.End
 
 	// Get dashboard analytics with timeout
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 
-	logger.Debugf("Dashboard request for log_path: %s, parsed start_time: %v, end_time: %v", req.LogPath, startTime, endTime)
+	logger.Debugf("Dashboard request for log_path: %s, parsed start_time: %v, end_time: %v", safeLogPath, startTime, endTime)
 
 	// Use main_log_path field for efficient log group queries instead of expanding file paths
 	// This provides much better performance by using indexed field filtering
-	logger.Debugf("Dashboard querying log group with main_log_path: %s", req.LogPath)
+	logger.Debugf("Dashboard querying log group with main_log_path: %s", safeLogPath)
 
 	// Build dashboard query request
+	// lgtm[go/path-injection]
 	dashboardReq := &analytics.DashboardQueryRequest{
-		LogPath:   req.LogPath,
-		LogPaths:  []string{req.LogPath}, // Use single main log path
+		LogPath:   safeLogPath,
+		LogPaths:  []string{safeLogPath}, // Use single main log path
 		StartTime: startTime.Unix(),
 		EndTime:   endTime.Unix(),
+		Location:  window.Location,
 	}
 	logger.Debugf("Query parameters - LogPath='%s', StartTime=%v, EndTime=%v",
 		dashboardReq.LogPath, dashboardReq.StartTime, dashboardReq.EndTime)
@@ -648,25 +819,41 @@ func GetWorldMapData(c *gin.Context) {
 		return
 	}
 
+	rawLogPath := req.Path
+	safeLogPath := ""
+
+	if rawLogPath != "" {
+		decodedPath, err := decodeAndValidateLogPath(rawLogPath)
+		if err != nil {
+			cosy.ErrHandler(c, err)
+			return
+		}
+		safeLogPath = decodedPath
+	}
+
 	// Use default access log path if Path is empty
-	if req.Path == "" {
+	if safeLogPath == "" {
 		defaultLogPath := nginx.GetAccessLogPath()
 		if defaultLogPath != "" {
-			req.Path = defaultLogPath
-			logger.Debugf("Using default access log path for world map: %s", req.Path)
+			safeLogPath = defaultLogPath
+			logger.Debugf("Using default access log path for world map: %s", safeLogPath)
 		}
 	}
 
 	// Validate log path if provided
-	if req.Path != "" {
-		if err := analyticsService.ValidateLogPath(req.Path); err != nil {
+	if safeLogPath != "" {
+		if err := analyticsService.ValidateLogPath(safeLogPath); err != nil {
 			cosy.ErrHandler(c, err)
 			return
 		}
 	}
 
+	if rejectErrorLog(c, safeLogPath) {
+		return
+	}
+
 	// Use main_log_path field for efficient log group queries instead of expanding file paths
-	logger.Debugf("WorldMapData - Using main_log_path field for log group: %s", req.Path)
+	logger.Debugf("WorldMapData - Using main_log_path field for log group: %s", safeLogPath)
 
 	// Get world map data with timeout
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
@@ -675,9 +862,9 @@ func GetWorldMapData(c *gin.Context) {
 	geoReq := &analytics.GeoQueryRequest{
 		StartTime:      req.StartTime,
 		EndTime:        req.EndTime,
-		LogPath:        req.Path,
-		LogPaths:       []string{req.Path}, // Use single main log path
-		UseMainLogPath: true,               // Use main_log_path field for efficient queries
+		LogPath:        safeLogPath,
+		LogPaths:       []string{safeLogPath}, // Use single main log path
+		UseMainLogPath: true,                  // Use main_log_path field for efficient queries
 		Limit:          req.Limit,
 	}
 	logger.Debugf("WorldMapData - GeoQueryRequest: %+v", geoReq)
@@ -749,25 +936,41 @@ func GetChinaMapData(c *gin.Context) {
 		return
 	}
 
+	rawLogPath := req.Path
+	safeLogPath := ""
+
+	if rawLogPath != "" {
+		decodedPath, err := decodeAndValidateLogPath(rawLogPath)
+		if err != nil {
+			cosy.ErrHandler(c, err)
+			return
+		}
+		safeLogPath = decodedPath
+	}
+
 	// Use default access log path if Path is empty
-	if req.Path == "" {
+	if safeLogPath == "" {
 		defaultLogPath := nginx.GetAccessLogPath()
 		if defaultLogPath != "" {
-			req.Path = defaultLogPath
-			logger.Debugf("Using default access log path for China map: %s", req.Path)
+			safeLogPath = defaultLogPath
+			logger.Debugf("Using default access log path for China map: %s", safeLogPath)
 		}
 	}
 
 	// Validate log path if provided
-	if req.Path != "" {
-		if err := analyticsService.ValidateLogPath(req.Path); err != nil {
+	if safeLogPath != "" {
+		if err := analyticsService.ValidateLogPath(safeLogPath); err != nil {
 			cosy.ErrHandler(c, err)
 			return
 		}
 	}
 
+	if rejectErrorLog(c, safeLogPath) {
+		return
+	}
+
 	// Use main_log_path field for efficient log group queries instead of expanding file paths
-	logger.Debugf("ChinaMapData - Using main_log_path field for log group: %s", req.Path)
+	logger.Debugf("ChinaMapData - Using main_log_path field for log group: %s", safeLogPath)
 
 	// Get China map data with timeout
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
@@ -776,9 +979,9 @@ func GetChinaMapData(c *gin.Context) {
 	geoReq := &analytics.GeoQueryRequest{
 		StartTime:      req.StartTime,
 		EndTime:        req.EndTime,
-		LogPath:        req.Path,
-		LogPaths:       []string{req.Path}, // Use single main log path
-		UseMainLogPath: true,               // Use main_log_path field for efficient queries
+		LogPath:        safeLogPath,
+		LogPaths:       []string{safeLogPath}, // Use single main log path
+		UseMainLogPath: true,                  // Use main_log_path field for efficient queries
 		Limit:          req.Limit,
 	}
 	logger.Debugf("ChinaMapData - GeoQueryRequest: %+v", geoReq)
@@ -829,6 +1032,241 @@ func GetChinaMapData(c *gin.Context) {
 	})
 }
 
+// ChinaCityMapRequest represents the request for city-level data within a China province
+type ChinaCityMapRequest struct {
+	AnalyticsRequest
+	Province string `json:"province" binding:"required"`
+}
+
+func bindChinaCityMapRequest(c *gin.Context) (ChinaCityMapRequest, bool) {
+	var payload ChinaCityMapRequest
+	if !cosy.BindAndValid(c, &payload) {
+		return ChinaCityMapRequest{}, false
+	}
+
+	return payload, true
+}
+
+func isCustomMMDBEnabled() bool {
+	return strings.TrimSpace(nginxSettings.NginxLogSettings.IndexCustomMMDB) != ""
+}
+
+func buildCityCustomLabel(city string, fields map[string]interface{}) string {
+	base := strings.TrimSpace(city)
+	if base == "" {
+		return ""
+	}
+
+	customParts := make([]string, 0, 4)
+	for _, key := range []string{"c1", "c2", "c3", "c4"} {
+		if value := toOptionalString(fields[key]); value != "" {
+			customParts = append(customParts, value)
+		}
+	}
+
+	if len(customParts) == 0 {
+		return base
+	}
+
+	return base + " · " + strings.Join(customParts, " · ")
+}
+
+func buildCustomMMDBCityTopData(
+	ctx context.Context,
+	searcherService searcher.SearcherInterface,
+	geoReq *analytics.GeoQueryRequest,
+	province string,
+) ([]GeoDataItem, error) {
+	if searcherService == nil || geoReq == nil {
+		return nil, nil
+	}
+
+	const pageSize = 1000
+	const maxPages = 200
+
+	labelCounts := make(map[string]int)
+	var searchAfter []string
+
+	for range maxPages {
+		searchReq := &searcher.SearchRequest{
+			StartTime:      &geoReq.StartTime,
+			EndTime:        &geoReq.EndTime,
+			LogPaths:       geoReq.LogPaths,
+			UseMainLogPath: geoReq.UseMainLogPath,
+			Countries:      []string{"CN"},
+			Provinces:      []string{province},
+			Limit:          pageSize,
+			SortBy:         "timestamp",
+			SortOrder:      "desc",
+			SearchAfter:    searchAfter,
+			UseCache:       true,
+		}
+
+		result, err := searcherService.Search(ctx, searchReq)
+		if err != nil {
+			return nil, err
+		}
+
+		if len(result.Hits) == 0 {
+			break
+		}
+
+		for _, hit := range result.Hits {
+			city := toOptionalString(hit.Fields["city"])
+			if city == "" {
+				continue
+			}
+
+			label := buildCityCustomLabel(city, hit.Fields)
+			if label == "" {
+				continue
+			}
+
+			labelCounts[label]++
+		}
+
+		lastSort := result.Hits[len(result.Hits)-1].Sort
+		if len(lastSort) == 0 {
+			break
+		}
+
+		searchAfter = append([]string(nil), lastSort...)
+		if len(result.Hits) < pageSize {
+			break
+		}
+	}
+
+	if len(labelCounts) == 0 {
+		return nil, nil
+	}
+
+	total := 0
+	topData := make([]GeoDataItem, 0, len(labelCounts))
+	for label, count := range labelCounts {
+		total += count
+		topData = append(topData, GeoDataItem{Name: label, Value: count})
+	}
+
+	sort.Slice(topData, func(i, j int) bool {
+		if topData[i].Value == topData[j].Value {
+			return topData[i].Name < topData[j].Name
+		}
+		return topData[i].Value > topData[j].Value
+	})
+
+	if len(topData) > 10 {
+		topData = topData[:10]
+	}
+
+	for i := range topData {
+		if total > 0 {
+			topData[i].Percent = (float64(topData[i].Value) / float64(total)) * 100
+		}
+	}
+
+	return topData, nil
+}
+
+// GetChinaCityMapData provides city-level geographic data for a China province
+func GetChinaCityMapData(c *gin.Context) {
+	req, ok := bindChinaCityMapRequest(c)
+	if !ok {
+		return
+	}
+
+	analyticsService := nginx_log.GetAnalytics()
+	if analyticsService == nil {
+		cosy.ErrHandler(c, nginx_log.ErrModernAnalyticsNotAvailable)
+		return
+	}
+	searcherService := nginx_log.GetSearcher()
+	if searcherService == nil {
+		cosy.ErrHandler(c, nginx_log.ErrModernSearcherNotAvailable)
+		return
+	}
+
+	rawLogPath := req.Path
+	safeLogPath := ""
+
+	if rawLogPath != "" {
+		decodedPath, err := decodeAndValidateLogPath(rawLogPath)
+		if err != nil {
+			cosy.ErrHandler(c, err)
+			return
+		}
+		safeLogPath = decodedPath
+	}
+
+	if safeLogPath == "" {
+		defaultLogPath := nginx.GetAccessLogPath()
+		if defaultLogPath != "" {
+			safeLogPath = defaultLogPath
+		}
+	}
+
+	if safeLogPath != "" {
+		if err := analyticsService.ValidateLogPath(safeLogPath); err != nil {
+			cosy.ErrHandler(c, err)
+			return
+		}
+	}
+
+	if rejectErrorLog(c, safeLogPath) {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+
+	geoReq := &analytics.GeoQueryRequest{
+		StartTime:      req.StartTime,
+		EndTime:        req.EndTime,
+		LogPath:        safeLogPath,
+		LogPaths:       []string{safeLogPath},
+		UseMainLogPath: true,
+		Limit:          req.Limit,
+	}
+
+	data, err := analyticsService.GetGeoDistributionByProvince(ctx, geoReq, "CN", req.Province)
+	if err != nil {
+		cosy.ErrHandler(c, err)
+		return
+	}
+
+	chartData := make([]GeoDataItem, 0, len(data.Countries))
+	totalValue := 0
+	for _, value := range data.Countries {
+		totalValue += value
+	}
+
+	for name, value := range data.Countries {
+		percent := 0.0
+		if totalValue > 0 {
+			percent = (float64(value) / float64(totalValue)) * 100
+		}
+		chartData = append(chartData, GeoDataItem{Name: name, Value: value, Percent: percent})
+	}
+
+	sort.Slice(chartData, func(i, j int) bool {
+		return chartData[i].Value > chartData[j].Value
+	})
+
+	var topData []GeoDataItem
+	if isCustomMMDBEnabled() {
+		topData, err = buildCustomMMDBCityTopData(ctx, searcherService, geoReq, req.Province)
+		if err != nil {
+			cosy.ErrHandler(c, err)
+			return
+		}
+	}
+
+	c.JSON(http.StatusOK, ChinaCityMapResponse{
+		Data:           chartData,
+		TopData:        topData,
+		CustomMMDBMode: isCustomMMDBEnabled(),
+	})
+}
+
 // GetGeoStats provides geographic statistics
 func GetGeoStats(c *gin.Context) {
 	var req AnalyticsRequest
@@ -843,25 +1281,41 @@ func GetGeoStats(c *gin.Context) {
 		return
 	}
 
+	rawLogPath := req.Path
+	safeLogPath := ""
+
+	if rawLogPath != "" {
+		decodedPath, err := decodeAndValidateLogPath(rawLogPath)
+		if err != nil {
+			cosy.ErrHandler(c, err)
+			return
+		}
+		safeLogPath = decodedPath
+	}
+
 	// Use default access log path if Path is empty
-	if req.Path == "" {
+	if safeLogPath == "" {
 		defaultLogPath := nginx.GetAccessLogPath()
 		if defaultLogPath != "" {
-			req.Path = defaultLogPath
-			logger.Debugf("Using default access log path for geo stats: %s", req.Path)
+			safeLogPath = defaultLogPath
+			logger.Debugf("Using default access log path for geo stats: %s", safeLogPath)
 		}
 	}
 
 	// Validate log path if provided
-	if req.Path != "" {
-		if err := analyticsService.ValidateLogPath(req.Path); err != nil {
+	if safeLogPath != "" {
+		if err := analyticsService.ValidateLogPath(safeLogPath); err != nil {
 			cosy.ErrHandler(c, err)
 			return
 		}
 	}
 
+	if rejectErrorLog(c, safeLogPath) {
+		return
+	}
+
 	// Use main_log_path field for efficient log group queries instead of expanding file paths
-	logger.Debugf("GeoStats - Using main_log_path field for log group: %s", req.Path)
+	logger.Debugf("GeoStats - Using main_log_path field for log group: %s", safeLogPath)
 
 	// Set default limit if not provided
 	if req.Limit == 0 {
@@ -875,9 +1329,9 @@ func GetGeoStats(c *gin.Context) {
 	geoReq := &analytics.GeoQueryRequest{
 		StartTime:      req.StartTime,
 		EndTime:        req.EndTime,
-		LogPath:        req.Path,
-		LogPaths:       []string{req.Path}, // Use single main log path
-		UseMainLogPath: true,               // Use main_log_path field for efficient queries
+		LogPath:        safeLogPath,
+		LogPaths:       []string{safeLogPath}, // Use single main log path
+		UseMainLogPath: true,                  // Use main_log_path field for efficient queries
 		Limit:          req.Limit,
 	}
 
@@ -898,62 +1352,53 @@ func GetGeoStats(c *gin.Context) {
 	})
 }
 
-// getCardinalityCount is a helper function to get accurate cardinality counts using the analytics service
+// getCardinalityCount counts the distinct values of field among the rows the
+// search request selects. Every filter of the request applies, so the unique
+// visitor and page counts match the rows the search returned.
 func getCardinalityCount(ctx context.Context, field string, searchReq *searcher.SearchRequest) int {
-	logger.Debugf("🔍 getCardinalityCount: Starting cardinality count for field '%s'", field)
-
-	// Create a CardinalityRequest from the SearchRequest
-	cardReq := &searcher.CardinalityRequest{
-		Field:          field,
-		StartTime:      searchReq.StartTime,
-		EndTime:        searchReq.EndTime,
-		LogPaths:       searchReq.LogPaths,
-		UseMainLogPath: searchReq.UseMainLogPath, // Use main_log_path field if enabled
-	}
-	logger.Debugf("🔍 CardinalityRequest: Field=%s, StartTime=%v, EndTime=%v, LogPaths=%v",
-		cardReq.Field, cardReq.StartTime, cardReq.EndTime, cardReq.LogPaths)
-
-	// Try to get the searcher to access cardinality counter
 	searcherService := nginx_log.GetSearcher()
 	if searcherService == nil {
-		logger.Debugf("🚨 getCardinalityCount: ModernSearcher not available for field %s", field)
+		logger.Debugf("getCardinalityCount: searcher not available for field %s", field)
 		return 0
 	}
-	logger.Debugf("🔍 getCardinalityCount: ModernSearcher available, type: %T", searcherService)
 
-	// Use searcher to access Counter
-	if searcherService != nil {
-		ds := searcherService
-		logger.Debugf("🔍 getCardinalityCount: Successfully cast to Searcher")
-		shards := ds.GetShards()
-		logger.Debugf("🔍 getCardinalityCount: Retrieved %d shards", len(shards))
-		if len(shards) > 0 {
-			// Check shard health
-			for i, shard := range shards {
-				logger.Debugf("🔍 getCardinalityCount: Shard %d: %v", i, shard != nil)
-			}
-
-			cardinalityCounter := searcher.NewCounter(shards)
-			logger.Debugf("🔍 getCardinalityCount: Created Counter")
-			result, err := cardinalityCounter.Count(ctx, cardReq)
-			if err != nil {
-				logger.Debugf("🚨 getCardinalityCount: Counter failed for field %s: %v", field, err)
-				return 0
-			}
-
-			if result.Error != "" {
-				logger.Debugf("🚨 getCardinalityCount: Counter returned error for field %s: %s", field, result.Error)
-				return 0
-			}
-
-			logger.Debugf("✅ getCardinalityCount: Successfully got cardinality for field %s: %d", field, result.Cardinality)
-			return int(result.Cardinality)
-		} else {
-			logger.Debugf("🚨 getCardinalityCount: Searcher has no shards for field %s", field)
-		}
-	} else {
-		logger.Debugf("🚨 getCardinalityCount: Searcher is not Searcher (type: %T) for field %s", searcherService, field)
+	count, err := searcherService.Cardinality(ctx, field, searchReq)
+	if err != nil {
+		logger.Debugf("getCardinalityCount: counting %s failed: %v", field, err)
+		return 0
 	}
+	return int(count)
+}
 
-	return 0
+// rejectErrorLog answers 400 for an error log, which has no traffic to chart.
+// It reports whether it answered.
+func rejectErrorLog(c *gin.Context, logPath string) bool {
+	if logPath == "" || !nginx_log.IsErrorLogGroup(utils.MainLogPathFromFile(logPath)) {
+		return false
+	}
+	c.JSON(http.StatusBadRequest, ErrorResponse{Error: "The dashboard and maps are not available for error logs"})
+	return true
+}
+
+// enrichErrorLogEntry adds the parts of an error log entry the index does not
+// keep, re-read from its raw line: message, process, connection, server,
+// upstream, host and request.
+func enrichErrorLogEntry(entry map[string]interface{}) map[string]interface{} {
+	level, _ := entry["level"].(string)
+	raw, _ := entry["raw"].(string)
+	if level == "" || raw == "" {
+		return entry
+	}
+	parsed, ok := parser.ParseErrorLine(raw)
+	if !ok {
+		return entry
+	}
+	entry["message"] = parsed.Message
+	entry["pid"] = parsed.PID
+	entry["connection"] = parsed.Connection
+	entry["server"] = parsed.Server
+	entry["upstream"] = parsed.Upstream
+	entry["host"] = parsed.Host
+	entry["request"] = parsed.Request
+	return entry
 }

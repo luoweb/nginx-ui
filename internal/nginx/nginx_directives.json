@@ -271,6 +271,11 @@
       "https://nginx.org/en/docs/http/ngx_http_core_module.html#client_body_buffer_size"
     ]
   },
+  "client_body_early_read": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_core_module.html#client_body_early_read"
+    ]
+  },
   "client_body_in_file_only": {
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_core_module.html#client_body_in_file_only"
@@ -359,6 +364,166 @@
   "dav_methods": {
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_dav_module.html#dav_methods"
+    ]
+  },
+  "db_auth": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_auth"
+    ]
+  },
+  "db_bind": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_bind"
+    ]
+  },
+  "db_buffer_size": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_buffer_size"
+    ]
+  },
+  "db_cache": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_cache"
+    ]
+  },
+  "db_connect_timeout": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_connect_timeout"
+    ]
+  },
+  "db_get": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_get"
+    ]
+  },
+  "db_name": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_name"
+    ]
+  },
+  "db_next_upstream": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_next_upstream"
+    ]
+  },
+  "db_next_upstream_timeout": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_next_upstream_timeout"
+    ]
+  },
+  "db_next_upstream_tries": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_next_upstream_tries"
+    ]
+  },
+  "db_pass": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_pass"
+    ]
+  },
+  "db_read_timeout": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_read_timeout"
+    ]
+  },
+  "db_send_timeout": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_send_timeout"
+    ]
+  },
+  "db_socket_keepalive": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_socket_keepalive"
+    ]
+  },
+  "db_ssl": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl"
+    ]
+  },
+  "db_ssl_certificate": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_certificate"
+    ]
+  },
+  "db_ssl_certificate_cache": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_certificate_cache"
+    ]
+  },
+  "db_ssl_certificate_key": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_certificate_key"
+    ]
+  },
+  "db_ssl_ciphers": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_ciphers"
+    ]
+  },
+  "db_ssl_conf_command": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_conf_command"
+    ]
+  },
+  "db_ssl_crl": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_crl"
+    ]
+  },
+  "db_ssl_key_log": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_key_log"
+    ]
+  },
+  "db_ssl_name": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_name"
+    ]
+  },
+  "db_ssl_password_file": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_password_file"
+    ]
+  },
+  "db_ssl_protocols": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_protocols"
+    ]
+  },
+  "db_ssl_server_name": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_server_name"
+    ]
+  },
+  "db_ssl_session_reuse": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_session_reuse"
+    ]
+  },
+  "db_ssl_trusted_certificate": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_trusted_certificate"
+    ]
+  },
+  "db_ssl_verify": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_verify"
+    ]
+  },
+  "db_ssl_verify_depth": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_ssl_verify_depth"
+    ]
+  },
+  "db_type": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_type"
+    ]
+  },
+  "db_var": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_db_module.html#db_var"
     ]
   },
   "debug_connection": {
@@ -707,6 +872,16 @@
       "https://nginx.org/en/docs/http/ngx_http_fastcgi_module.html#fastcgi_socket_keepalive"
     ]
   },
+  "fastcgi_socket_rcvbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_fastcgi_module.html#fastcgi_socket_rcvbuf"
+    ]
+  },
+  "fastcgi_socket_sndbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_fastcgi_module.html#fastcgi_socket_sndbuf"
+    ]
+  },
   "fastcgi_split_path_info": {
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_fastcgi_module.html#fastcgi_split_path_info"
@@ -869,6 +1044,16 @@
   "grpc_socket_keepalive": {
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_grpc_module.html#grpc_socket_keepalive"
+    ]
+  },
+  "grpc_socket_rcvbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_grpc_module.html#grpc_socket_rcvbuf"
+    ]
+  },
+  "grpc_socket_sndbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_grpc_module.html#grpc_socket_sndbuf"
     ]
   },
   "grpc_ssl_certificate": {
@@ -1417,6 +1602,16 @@
       "https://nginx.org/en/docs/stream/ngx_stream_js_module.html#js_var"
     ]
   },
+  "json_max_depth": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_json_module.html#json_max_depth"
+    ]
+  },
+  "json_set": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_json_module.html#json_set"
+    ]
+  },
   "keepalive": {
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_upstream_module.html#keepalive"
@@ -1477,6 +1672,11 @@
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_upstream_module.html#least_time",
       "https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#least_time"
+    ]
+  },
+  "license_pending_token": {
+    "links": [
+      "https://nginx.org/en/docs/ngx_mgmt_module.html#license_pending_token"
     ]
   },
   "license_token": {
@@ -2367,6 +2567,18 @@
       "https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_socket_keepalive"
     ]
   },
+  "proxy_socket_rcvbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_socket_rcvbuf",
+      "https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_socket_rcvbuf"
+    ]
+  },
+  "proxy_socket_sndbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_socket_sndbuf",
+      "https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_socket_sndbuf"
+    ]
+  },
   "proxy_ssl": {
     "links": [
       "https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl"
@@ -2854,6 +3066,16 @@
       "https://nginx.org/en/docs/http/ngx_http_scgi_module.html#scgi_socket_keepalive"
     ]
   },
+  "scgi_socket_rcvbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_scgi_module.html#scgi_socket_rcvbuf"
+    ]
+  },
+  "scgi_socket_sndbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_scgi_module.html#scgi_socket_sndbuf"
+    ]
+  },
   "scgi_store": {
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_scgi_module.html#scgi_store"
@@ -2970,6 +3192,11 @@
   "session_store": {
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_oidc_module.html#session_store"
+    ]
+  },
+  "session_sync_leeway": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_oidc_module.html#session_sync_leeway"
     ]
   },
   "session_timeout": {
@@ -3481,6 +3708,16 @@
       "https://nginx.org/en/docs/http/ngx_http_tunnel_module.html#tunnel_socket_keepalive"
     ]
   },
+  "tunnel_socket_rcvbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_tunnel_module.html#tunnel_socket_rcvbuf"
+    ]
+  },
+  "tunnel_socket_sndbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_tunnel_module.html#tunnel_socket_sndbuf"
+    ]
+  },
   "types": {
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_core_module.html#types"
@@ -3817,6 +4054,16 @@
       "https://nginx.org/en/docs/http/ngx_http_uwsgi_module.html#uwsgi_socket_keepalive"
     ]
   },
+  "uwsgi_socket_rcvbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_uwsgi_module.html#uwsgi_socket_rcvbuf"
+    ]
+  },
+  "uwsgi_socket_sndbuf": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_uwsgi_module.html#uwsgi_socket_sndbuf"
+    ]
+  },
   "uwsgi_ssl_certificate": {
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_uwsgi_module.html#uwsgi_ssl_certificate"
@@ -3982,6 +4229,11 @@
   "xml_entities": {
     "links": [
       "https://nginx.org/en/docs/http/ngx_http_xslt_module.html#xml_entities"
+    ]
+  },
+  "xml_external_entities": {
+    "links": [
+      "https://nginx.org/en/docs/http/ngx_http_xslt_module.html#xml_external_entities"
     ]
   },
   "xslt_last_modified": {

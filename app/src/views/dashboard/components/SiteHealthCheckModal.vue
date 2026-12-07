@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import type { EnhancedHealthCheckConfig, HeaderItem, SiteInfo } from '@/api/site_navigation'
-import { CloseOutlined, PlusOutlined } from '@ant-design/icons-vue'
+import type { SelectProps } from 'antdv-next'
+import type { ExternalNotify } from '@/api/external_notify'
+import type { EnhancedHealthCheckConfig, HeaderItem, ProbeKindInfo, SiteInfo } from '@/api/site_navigation'
+import { CloseOutlined, PlusOutlined } from '@antdv-next/icons'
+import { listExternalNotifies } from '@/api/external_notify'
 import { siteNavigationApi } from '@/api/site_navigation'
+import PluginConfigForm from '@/components/PluginConfigForm'
 
 interface Props {
   site?: SiteInfo
 }
 
 interface Emits {
-  (e: 'save', config: EnhancedHealthCheckConfig): void
   (e: 'refresh'): void
 }
 
@@ -18,9 +21,33 @@ const { message } = useGlobalApp()
 
 const visible = defineModel<boolean>('open', { required: true })
 const testing = ref(false)
+const externalNotifies = ref<ExternalNotify[]>([])
+// Probe kinds plugins offer next to the built-in check
+const probeKinds = ref<ProbeKindInfo[]>([])
+
+const methodOptions: SelectProps['options'] = [
+  { label: 'GET', value: 'GET' },
+  { label: 'POST', value: 'POST' },
+  { label: 'PUT', value: 'PUT' },
+  { label: 'HEAD', value: 'HEAD' },
+  { label: 'OPTIONS', value: 'OPTIONS' },
+]
+
+function formatNotifyLabel(notify: ExternalNotify): string {
+  const description = notify.description?.trim()
+  const suffix = description
+    ? ` (${description})`
+    : ''
+  return `${notify.type} (#${notify.id})${suffix}`
+}
+
+const notificationOptions = computed<SelectProps['options']>(() => externalNotifies.value.map(notify => ({
+  label: formatNotifyLabel(notify),
+  value: notify.id,
+})))
 
 const formData = ref<EnhancedHealthCheckConfig>({
-  // Basic settings (health check is always enabled)
+  // Basic settings
   enabled: true,
   interval: 300,
   timeout: 10,
@@ -35,6 +62,8 @@ const formData = ref<EnhancedHealthCheckConfig>({
   path: '/',
   headers: [],
   body: '',
+  targetURL: '',
+  clickURL: '',
 
   // Response validation
   expectedStatus: [200],
@@ -52,16 +81,51 @@ const formData = ref<EnhancedHealthCheckConfig>({
   sourceIP: '',
   clientCert: '',
   clientKey: '',
+
+  // Alert settings
+  alertEnabled: false,
+  alertStatusCodes: [502, 503, 504],
+  alertNetworkErrors: true,
+  alertFailureThreshold: 2,
+  alertRecoveryEnabled: true,
+  alertCooldownSeconds: 900,
+  externalNotifyIds: [],
+
+  // Plugin probe kind
+  probeKind: '',
+  probeConfig: {},
 })
+
+const usesProbeKind = computed(() => formData.value.probeKind !== '')
+
+const selectedProbeKind = computed(() => probeKinds.value.find(kind => kind.kind === formData.value.probeKind))
+
+// The selector only shows up when a plugin offers a kind, or when the site
+// still uses one whose plugin is gone.
+const probeKindOptions = computed<SelectProps['options']>(() => {
+  const options = [
+    {
+      label: $gettext('Built-in HTTP / gRPC check'),
+      value: '',
+    },
+    ...probeKinds.value.map(kind => ({ label: kind.name, value: kind.kind })),
+  ]
+  if (usesProbeKind.value && !selectedProbeKind.value) {
+    options.push({
+      label: $gettext('%{kind} (unavailable)', { kind: formData.value.probeKind }),
+      value: formData.value.probeKind,
+    })
+  }
+  return options
+})
+
+function handleProbeKindChange() {
+  formData.value.probeConfig = {}
+}
 
 interface StatusCodeOption {
   value: number
   label: string
-}
-
-interface StatusCodeGroup {
-  title: string
-  options: StatusCodeOption[]
 }
 
 function createStatusOption(code: number, description: string): StatusCodeOption {
@@ -71,9 +135,9 @@ function createStatusOption(code: number, description: string): StatusCodeOption
   }
 }
 
-const statusCodeGroups: StatusCodeGroup[] = [
+const statusCodeOptions = computed<SelectProps['options']>(() => [
   {
-    title: $gettext('Informational Responses (1xx)'),
+    label: $gettext('Informational Responses (1xx)'),
     options: [
       createStatusOption(100, 'Continue'),
       createStatusOption(101, 'Switching Protocols'),
@@ -82,7 +146,7 @@ const statusCodeGroups: StatusCodeGroup[] = [
     ],
   },
   {
-    title: $gettext('Successful Responses (2xx)'),
+    label: $gettext('Successful Responses (2xx)'),
     options: [
       createStatusOption(200, 'OK'),
       createStatusOption(201, 'Created'),
@@ -97,7 +161,7 @@ const statusCodeGroups: StatusCodeGroup[] = [
     ],
   },
   {
-    title: $gettext('Redirection Messages (3xx)'),
+    label: $gettext('Redirection Messages (3xx)'),
     options: [
       createStatusOption(300, 'Multiple Choices'),
       createStatusOption(301, 'Moved Permanently'),
@@ -111,7 +175,7 @@ const statusCodeGroups: StatusCodeGroup[] = [
     ],
   },
   {
-    title: $gettext('Client Error Responses (4xx)'),
+    label: $gettext('Client Error Responses (4xx)'),
     options: [
       createStatusOption(400, 'Bad Request'),
       createStatusOption(401, 'Unauthorized'),
@@ -145,7 +209,7 @@ const statusCodeGroups: StatusCodeGroup[] = [
     ],
   },
   {
-    title: $gettext('Server Error Responses (5xx)'),
+    label: $gettext('Server Error Responses (5xx)'),
     options: [
       createStatusOption(500, 'Internal Server Error'),
       createStatusOption(501, 'Not Implemented'),
@@ -160,7 +224,7 @@ const statusCodeGroups: StatusCodeGroup[] = [
       createStatusOption(511, 'Network Authentication Required'),
     ],
   },
-]
+])
 
 // Load existing config when site changes
 watchEffect(async () => {
@@ -174,7 +238,13 @@ async function loadExistingConfig() {
     return
 
   try {
-    const config = await siteNavigationApi.getHealthCheck(props.site.id)
+    const [config, notifyResponse, probeKindResponse] = await Promise.all([
+      siteNavigationApi.getHealthCheck(props.site.id),
+      listExternalNotifies(),
+      siteNavigationApi.getProbeKinds().catch(() => ({ data: [] as ProbeKindInfo[] })),
+    ])
+    externalNotifies.value = (notifyResponse.data || []).filter(item => item.enabled)
+    probeKinds.value = probeKindResponse.data || []
 
     // Convert backend config to frontend format
     formData.value = {
@@ -193,6 +263,8 @@ async function loadExistingConfig() {
       path: config.health_check_config?.path ?? '/',
       headers: convertHeadersToArray(config.health_check_config?.headers ?? {}),
       body: config.health_check_config?.body ?? '',
+      targetURL: config.health_check_config?.target_url ?? '',
+      clickURL: config.health_check_config?.click_url ?? '',
 
       // Response validation
       expectedStatus: config.health_check_config?.expected_status ?? [200],
@@ -210,6 +282,19 @@ async function loadExistingConfig() {
       sourceIP: config.health_check_config?.source_ip ?? '',
       clientCert: config.health_check_config?.client_cert ?? '',
       clientKey: config.health_check_config?.client_key ?? '',
+
+      // Alert settings
+      alertEnabled: config.health_check_alert?.enabled ?? false,
+      alertStatusCodes: config.health_check_alert?.status_codes ?? [502, 503, 504],
+      alertNetworkErrors: config.health_check_alert?.network_errors ?? true,
+      alertFailureThreshold: config.health_check_alert?.failure_threshold ?? 2,
+      alertRecoveryEnabled: config.health_check_alert?.recovery_enabled ?? true,
+      alertCooldownSeconds: config.health_check_alert?.cooldown_seconds ?? 900,
+      externalNotifyIds: config.health_check_alert?.external_notify_ids ?? [],
+
+      // Plugin probe kind
+      probeKind: config.probe_kind ?? '',
+      probeConfig: { ...config.probe_config },
     }
   }
   catch (error) {
@@ -221,7 +306,7 @@ async function loadExistingConfig() {
 
 function resetForm() {
   formData.value = {
-    // Basic settings (health check is always enabled)
+    // Basic settings
     enabled: true,
     interval: 300,
     timeout: 10,
@@ -236,6 +321,8 @@ function resetForm() {
     path: '/',
     headers: [],
     body: '',
+    targetURL: '',
+    clickURL: '',
 
     // Response validation
     expectedStatus: [200],
@@ -253,6 +340,19 @@ function resetForm() {
     sourceIP: '',
     clientCert: '',
     clientKey: '',
+
+    // Alert settings
+    alertEnabled: false,
+    alertStatusCodes: [502, 503, 504],
+    alertNetworkErrors: true,
+    alertFailureThreshold: 2,
+    alertRecoveryEnabled: true,
+    alertCooldownSeconds: 900,
+    externalNotifyIds: [],
+
+    // Plugin probe kind
+    probeKind: '',
+    probeConfig: {},
   }
 }
 
@@ -280,11 +380,15 @@ function isDefaultGrpcPort(port: string, protocol: string): boolean {
 }
 
 function getGrpcDefaultPort(urlProtocol: string, protocol: string): string {
-  return (urlProtocol === 'https:' || protocol === 'grpcs') ? '443' : '80'
+  return (urlProtocol === 'https:' || protocol === 'grpcs')
+    ? '443'
+    : '80'
 }
 
 function buildUrl(protocol: string, hostname: string, port?: string): string {
-  return port ? `${protocol}://${hostname}:${port}` : `${protocol}://${hostname}`
+  return port
+    ? `${protocol}://${hostname}:${port}`
+    : `${protocol}://${hostname}`
 }
 
 function getHttpTestUrl(protocol: string, siteUrl: string): string {
@@ -339,6 +443,28 @@ function getTestUrl(): string {
   }
 
   return props.site.display_url || props.site.url || ''
+}
+
+function getSiteListDisplayName(): string {
+  if (!props.site)
+    return '-'
+
+  const baseName = props.site.site_name || props.site.name || '-'
+  if (Number.isFinite(props.site.index) && props.site.index > 0)
+    return `${baseName} [${props.site.index}]`
+
+  return baseName
+}
+
+function getServerNameDisplay(): string {
+  if (!props.site)
+    return '-'
+
+  return props.site.name || '-'
+}
+
+function getModalTitle(): string {
+  return `${$gettext('Health Check Configuration')} - ${getSiteListDisplayName()}`
 }
 
 function addHeader() {
@@ -396,11 +522,30 @@ async function handleSave() {
         verify_hostname: config.verifyHostname,
         client_cert: config.clientCert,
         client_key: config.clientKey,
+        target_url: config.targetURL,
+        click_url: config.clickURL,
       },
+      health_check_alert: {
+        enabled: config.alertEnabled,
+        status_codes: config.alertStatusCodes,
+        network_errors: config.alertNetworkErrors,
+        failure_threshold: config.alertFailureThreshold,
+        recovery_enabled: config.alertRecoveryEnabled,
+        cooldown_seconds: config.alertCooldownSeconds,
+        external_notify_ids: config.externalNotifyIds,
+      },
+      probe_kind: config.probeKind || undefined,
+      probe_config: config.probeKind ? config.probeConfig : undefined,
     }
 
-    await siteNavigationApi.updateHealthCheck(props.site.id, backendConfig)
+    const response = await siteNavigationApi.updateHealthCheck(props.site.id, backendConfig)
     message.success($gettext('Health check configuration saved successfully'))
+    const failedNodes = (response.sync_results || []).filter(result => !result.success)
+    if (failedNodes.length > 0) {
+      message.warning($gettext('Saved locally, but failed to synchronize %{count} node(s)', {
+        count: String(failedNodes.length),
+      }))
+    }
 
     // Trigger site refresh to update display URLs
     emit('refresh')
@@ -439,16 +584,21 @@ async function handleTest() {
       grpc_service: formData.value.grpcService,
       grpc_method: formData.value.grpcMethod,
       timeout: formData.value.timeout,
+      target_url: formData.value.targetURL,
     }
 
     // Call test API endpoint (we'll need to create this)
-    const result = await siteNavigationApi.testHealthCheck(props.site.id, testConfig)
+    const result = await siteNavigationApi.testHealthCheck(props.site.id, testConfig, usesProbeKind.value
+      ? { probe_kind: formData.value.probeKind, probe_config: formData.value.probeConfig }
+      : {})
 
     if (result.success) {
-      message.success($gettext('Test successful! Response time: %{response_time}ms', { response_time: String(result.response_time || 0) }))
+      message.success($gettext('Test successful! Response time: %{response_time}ms', {
+        response_time: String(result.response_time || 0),
+      }))
     }
     else {
-      message.error($gettext('Test failed: %{error}', { error: result.error || 'Unknown error' }, true))
+      message.error($gettext('Test failed: %{error}', { error: result.error || 'Unknown error' }))
     }
   }
   catch (error) {
@@ -463,16 +613,23 @@ async function handleTest() {
 
 <template>
   <AModal
-    v-model:open="visible" :title="`${$gettext('Health Check Configuration')} - ${site?.name || getTestUrl()}`"
+    v-model:open="visible" :title="getModalTitle()"
     width="800px" @cancel="handleCancel"
   >
     <div>
+      <div class="mb-4 rounded-md bg-gray-50 p-3 text-sm text-gray-600 dark:bg-gray-800 dark:text-gray-300">
+        <div>
+          <span class="font-medium">{{ $gettext('Server Name') }}:</span>
+          <span class="ml-1">{{ getServerNameDisplay() }}</span>
+        </div>
+      </div>
+
       <AForm :model="formData" layout="vertical" :label-col="{ span: 24 }" :wrapper-col="{ span: 24 }">
         <div>
           <!-- Enable/Disable Health Check -->
           <AFormItem :label="$gettext('Enable Health Check')">
             <div class="flex items-center gap-2">
-              <ASwitch v-model:checked="formData.enabled" />
+              <ASwitch v-model:checked="formData.enabled" data-testid="site-health-check-enabled" />
               <span class="text-sm text-gray-500 dark:text-gray-400">
                 {{ formData.enabled ? $gettext('Health check is enabled') : $gettext('Health check is disabled') }}
               </span>
@@ -481,8 +638,36 @@ async function handleTest() {
 
           <ADivider />
 
+          <!-- Check method, shown when a plugin offers a probe kind -->
+          <AFormItem
+            v-if="probeKindOptions && probeKindOptions.length > 1"
+            :label="$gettext('Check Method')"
+          >
+            <ASelect
+              v-model:value="formData.probeKind"
+              data-testid="health-check-probe-kind"
+              :options="probeKindOptions"
+              @change="handleProbeKindChange"
+            />
+          </AFormItem>
+
+          <template v-if="usesProbeKind">
+            <AAlert
+              v-if="!selectedProbeKind"
+              type="warning"
+              show-icon
+              class="mb-4"
+              :title="$gettext('The plugin that provides this check is not enabled. The site is reported as an error until it is enabled again or another check method is selected.')"
+            />
+            <PluginConfigForm
+              v-else
+              v-model="formData.probeConfig"
+              :fields="selectedProbeKind.fields"
+            />
+          </template>
+
           <!-- Protocol Selection -->
-          <AFormItem :label="$gettext('Protocol')">
+          <AFormItem v-if="!usesProbeKind" :label="$gettext('Protocol')">
             <ARadioGroup v-model:value="formData.protocol">
               <ARadio value="http">
                 HTTP
@@ -499,28 +684,34 @@ async function handleTest() {
             </ARadioGroup>
           </AFormItem>
 
+          <AFormItem
+            :label="$gettext('Custom Health Check Target')"
+            :help="$gettext('Optional absolute URL. Use it when the public address differs from the actual upstream host or port.')"
+          >
+            <AInput
+              v-model:value="formData.targetURL"
+              data-testid="health-check-target-url"
+              :placeholder="getTestUrl() || 'https://127.0.0.1:8443'"
+            />
+          </AFormItem>
+
+          <AFormItem
+            :label="$gettext('Site Card Click URL')"
+            :help="$gettext('Optional absolute HTTP/HTTPS URL used when opening this site card. If empty, the default site URL is used.')"
+          >
+            <AInput
+              v-model:value="formData.clickURL"
+              data-testid="site-card-click-url"
+              :placeholder="props.site?.display_url || props.site?.url || 'https://127.0.0.1:8443'"
+            />
+          </AFormItem>
+
           <!-- HTTP/HTTPS Settings -->
-          <div v-if="!['grpc', 'grpcs'].includes(formData.protocol)">
+          <div v-if="!usesProbeKind && !['grpc', 'grpcs'].includes(formData.protocol)">
             <ARow :gutter="16">
               <ACol :span="12">
                 <AFormItem :label="$gettext('HTTP Method')">
-                  <ASelect v-model:value="formData.method" style="width: 100%">
-                    <ASelectOption value="GET">
-                      GET
-                    </ASelectOption>
-                    <ASelectOption value="POST">
-                      POST
-                    </ASelectOption>
-                    <ASelectOption value="PUT">
-                      PUT
-                    </ASelectOption>
-                    <ASelectOption value="HEAD">
-                      HEAD
-                    </ASelectOption>
-                    <ASelectOption value="OPTIONS">
-                      OPTIONS
-                    </ASelectOption>
-                  </ASelect>
+                  <ASelect v-model:value="formData.method" style="width: 100%" :options="methodOptions" />
                 </AFormItem>
               </ACol>
               <ACol :span="12">
@@ -560,21 +751,8 @@ async function handleTest() {
                 mode="multiple"
                 style="width: 100%"
                 placeholder="200, 201, 204..."
-              >
-                <ASelectOptGroup
-                  v-for="group in statusCodeGroups"
-                  :key="group.title"
-                  :label="group.title"
-                >
-                  <ASelectOption
-                    v-for="option in group.options"
-                    :key="option.value"
-                    :value="option.value"
-                  >
-                    {{ option.label }}
-                  </ASelectOption>
-                </ASelectOptGroup>
-              </ASelect>
+                :options="statusCodeOptions"
+              />
             </AFormItem>
 
             <ARow :gutter="16">
@@ -592,15 +770,15 @@ async function handleTest() {
           </div>
 
           <!-- gRPC/gRPCS Settings -->
-          <div v-if="['grpc', 'grpcs'].includes(formData.protocol)">
+          <div v-if="!usesProbeKind && ['grpc', 'grpcs'].includes(formData.protocol)">
             <AAlert
               v-if="['grpc', 'grpcs'].includes(formData.protocol)"
-              :message="formData.protocol === 'grpcs'
+              :title="formData.protocol === 'grpcs'
                 ? $gettext('gRPCS uses TLS encryption. Server must implement gRPC Health Check service. For testing, SSL validation is disabled by default.')
                 : $gettext('gRPC health check requires server to implement gRPC Health Check service (grpc.health.v1.Health).')" type="info" show-icon class="mb-4"
             />
             <AAlert
-              :message="$gettext('Note: If the server does not support gRPC Reflection, health checks may fail. Please ensure your gRPC server has Reflection enabled.')"
+              :title="$gettext('Note: If the server does not support gRPC Reflection, health checks may fail. Please ensure your gRPC server has Reflection enabled.')"
               type="warning" show-icon class="mb-4"
             />
             <ARow :gutter="16">
@@ -618,8 +796,8 @@ async function handleTest() {
           </div>
 
           <!-- Advanced Settings -->
-          <ACollapse>
-            <ACollapsePanel key="advanced" :header="$gettext('Advanced Settings')">
+          <ACollapse :items="[{ key: 'advanced', label: $gettext('Advanced Settings') }]">
+            <template #contentRender>
               <ARow :gutter="16">
                 <ACol :span="12">
                   <AFormItem :label="$gettext('Check Interval (seconds)')">
@@ -633,11 +811,11 @@ async function handleTest() {
                 </ACol>
               </ARow>
 
-              <AFormItem :label="$gettext('User Agent')">
+              <AFormItem v-if="!usesProbeKind" :label="$gettext('User Agent')">
                 <AInput v-model:value="formData.userAgent" />
               </AFormItem>
 
-              <div v-if="!['grpc', 'grpcs'].includes(formData.protocol)">
+              <div v-if="!usesProbeKind && !['grpc', 'grpcs'].includes(formData.protocol)">
                 <ARow :gutter="16">
                   <ACol :span="12">
                     <AFormItem :label="$gettext('Max Redirects')">
@@ -673,7 +851,7 @@ async function handleTest() {
               </div>
 
               <!-- DNS & Network -->
-              <ARow :gutter="16">
+              <ARow v-if="!usesProbeKind" :gutter="16">
                 <ACol :span="12">
                   <AFormItem :label="$gettext('DNS Resolver')">
                     <AInput v-model:value="formData.dnsResolver" placeholder="8.8.8.8:53" />
@@ -687,7 +865,7 @@ async function handleTest() {
               </ARow>
 
               <!-- Client Certificates -->
-              <ARow :gutter="16">
+              <ARow v-if="!usesProbeKind" :gutter="16">
                 <ACol :span="12">
                   <AFormItem :label="$gettext('Client Certificate')">
                     <AInput v-model:value="formData.clientCert" placeholder="/path/to/client.crt" />
@@ -699,8 +877,82 @@ async function handleTest() {
                   </AFormItem>
                 </ACol>
               </ARow>
-            </ACollapsePanel>
+            </template>
           </ACollapse>
+
+          <ADivider />
+
+          <section data-testid="health-check-alert-settings">
+            <AFormItem :label="$gettext('Failure Notifications')">
+              <div class="flex items-center gap-2">
+                <ASwitch v-model:checked="formData.alertEnabled" data-testid="health-alert-enabled" />
+                <span class="text-sm text-gray-500 dark:text-gray-400">
+                  {{ formData.alertEnabled ? $gettext('Notifications are enabled') : $gettext('Notifications are disabled') }}
+                </span>
+              </div>
+            </AFormItem>
+
+            <template v-if="formData.alertEnabled">
+              <AFormItem :label="$gettext('Failure Status Codes')">
+                <ASelect
+                  v-model:value="formData.alertStatusCodes"
+                  data-testid="health-alert-status-codes"
+                  mode="multiple"
+                  style="width: 100%"
+                  :placeholder="$gettext('Select status codes')"
+                  :options="statusCodeOptions"
+                />
+              </AFormItem>
+
+              <AFormItem>
+                <ACheckbox v-model:checked="formData.alertNetworkErrors" data-testid="health-alert-network-errors">
+                  {{ $gettext('Notify on connection, DNS, and timeout errors') }}
+                </ACheckbox>
+              </AFormItem>
+
+              <ARow :gutter="16">
+                <ACol :span="12">
+                  <AFormItem :label="$gettext('Consecutive Failures')">
+                    <AInputNumber
+                      v-model:value="formData.alertFailureThreshold"
+                      data-testid="health-alert-failure-threshold"
+                      :min="1"
+                      :max="100"
+                      style="width: 100%"
+                    />
+                  </AFormItem>
+                </ACol>
+                <ACol :span="12">
+                  <AFormItem :label="$gettext('Reminder Cooldown (seconds)')">
+                    <AInputNumber
+                      v-model:value="formData.alertCooldownSeconds"
+                      data-testid="health-alert-cooldown"
+                      :min="0"
+                      :max="86400"
+                      style="width: 100%"
+                    />
+                  </AFormItem>
+                </ACol>
+              </ARow>
+
+              <AFormItem>
+                <ACheckbox v-model:checked="formData.alertRecoveryEnabled" data-testid="health-alert-recovery">
+                  {{ $gettext('Notify when the site recovers') }}
+                </ACheckbox>
+              </AFormItem>
+
+              <AFormItem :label="$gettext('Notification Channels')">
+                <ASelect
+                  v-model:value="formData.externalNotifyIds"
+                  data-testid="health-alert-notifiers"
+                  mode="multiple"
+                  style="width: 100%"
+                  :placeholder="$gettext('Select notification channels')"
+                  :options="notificationOptions"
+                />
+              </AFormItem>
+            </template>
+          </section>
         </div>
       </AForm>
     </div>

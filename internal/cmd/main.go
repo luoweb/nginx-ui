@@ -46,7 +46,13 @@ func NewAppCmd() *cli.Command {
 				Usage:  "Reset the initial user password",
 				Action: user.ResetInitUserPassword,
 			},
+			CertCommand,
+			ResetMFACommand,
+			PluginCommand,
+			CtlCommand,
 			UpgradeDockerStep2Command,
+			HostSetupCommand,
+			DemoCommand,
 		},
 		Flags: []cli.Flag{
 			&cli.StringFlag{

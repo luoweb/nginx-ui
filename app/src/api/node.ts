@@ -1,13 +1,32 @@
-import type { ModelBase } from '@/api/curd'
+import type { SyncScope, SyncTask } from '@/api/cluster_sync'
+import type { GetListResponse, ModelBase } from '@/api/curd'
 import { extendCurdApi, http, useCurdApi } from '@uozi-admin/request'
 
 export interface Node extends ModelBase {
   name: string
   url: string
-  token: string
   status: boolean
   enabled: boolean
+  /** Whether the controller may install plugins on this node automatically. */
+  accept_plugin_sync: boolean
+  auth_method: 'legacy_secret' | 'paired_ed25519'
+  /** Only ever the redaction sentinel; reveal the real value with getSecret. */
+  legacy_secret?: string
+  has_credential: boolean
+  credential_status: 'active' | 'unpaired' | 'rotating' | 'revoked'
+  last_credential_use_at?: string
+  auth_upgrade_status?: 'pending' | 'in_progress' | 'waiting_target' | 'failed' | 'completed' | 'paused'
+  auth_upgrade_step?: 'queued' | 'request' | 'verify' | 'persist' | 'completed'
+  auth_upgrade_attempt_count: number
+  auth_upgrade_attempted_at?: string
+  auth_upgrade_next_retry_at?: string
+  auth_upgrade_completed_at?: string
+  auth_upgrade_error_code?: 'target_unsupported' | 'timeout' | 'connection_failed' | 'authentication_rejected' | 'target_rejected' | 'invalid_response' | 'invalid_confirmation' | 'persistence_failed' | 'missing_legacy_secret' | 'internal'
+  auth_upgrade_error?: string
   response_at?: string
+  connection_error?: string
+  connection_error_code?: 'clock_skew'
+  connection_error_at?: string
 }
 
 export interface NodeStatus {
@@ -69,10 +88,43 @@ function restartNginx(nodeIds: number[]) {
   return http.post('/nodes/restart_nginx', { node_ids: nodeIds })
 }
 
+/**
+ * Starts pushing the local configurations, sites and streams to the given nodes
+ * in the background.
+ */
+function syncConfigs(nodeIds: number[], scope: SyncScope = {}) {
+  return http.post<SyncTask>(`${baseUrl}/sync`, { node_ids: nodeIds, ...scope })
+}
+
+/**
+ * Lists the enabled nodes registered on this server. It bypasses the node
+ * proxy, so it still returns the local list while a remote node is selected.
+ */
+async function getLocalList() {
+  const nodes: AnalyticNode[] = []
+
+  for (let page = 1; ; page++) {
+    const response = await http.get<GetListResponse<AnalyticNode>>(baseUrl, {
+      params: { enabled: true, page, page_size: 100 },
+      skipNodeProxy: true,
+    })
+    nodes.push(...response.data)
+
+    const pagination = response.pagination
+    if (!pagination || pagination.current_page >= pagination.total_pages)
+      return nodes
+  }
+}
+
 const nodeApi = extendCurdApi(useCurdApi<Node>(baseUrl), {
   load_from_settings: () => http.post(`${baseUrl}/load_from_settings`),
   reloadNginx,
   restartNginx,
+  syncConfigs,
+  getLocalList,
+  getSecret: (id: number) => http.get<{ value: string }>(`${baseUrl}/${id}/secret`),
+  rotateCredential: (id: number) => http.post(`${baseUrl}/${id}/credentials/rotate`),
+  retryAuthUpgrade: (id: number) => http.post<Node>(`${baseUrl}/${id}/auth-upgrade/retry`),
 })
 
 export default nodeApi

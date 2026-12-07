@@ -3,10 +3,12 @@ package analytics
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/0xJacky/Nginx-UI/internal/nginx_log/searcher"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 func TestService_GetDashboardAnalytics_Success(t *testing.T) {
@@ -215,7 +217,7 @@ func TestService_GetDashboardAnalytics_EmptyResult(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.NotNil(t, result)
-	
+
 	// All arrays should not be nil, but can be empty
 	assert.NotNil(t, result.HourlyStats)
 	assert.NotNil(t, result.DailyStats)
@@ -254,7 +256,7 @@ func TestService_calculateHourlyStats(t *testing.T) {
 			{
 				Fields: map[string]interface{}{
 					"timestamp": float64(1640999500), // 2022-01-01 01:11:40 UTC (hour 1)
-					"ip":        "192.168.1.1", // Same IP as first hit
+					"ip":        "192.168.1.1",       // Same IP as first hit
 				},
 			},
 		},
@@ -282,7 +284,7 @@ func TestService_calculateHourlyStats(t *testing.T) {
 	assert.Equal(t, 1, statsWithData[0].PV)
 	assert.Equal(t, 1, statsWithData[0].UV)
 
-	// Second hour with data should have 2 PV and 2 UV  
+	// Second hour with data should have 2 PV and 2 UV
 	assert.Equal(t, 2, statsWithData[1].PV)
 	assert.Equal(t, 2, statsWithData[1].UV)
 }
@@ -310,7 +312,7 @@ func TestService_calculateDailyStats(t *testing.T) {
 			{
 				Fields: map[string]interface{}{
 					"timestamp": float64(1641082800), // 2022-01-02 00:20:00 UTC
-					"ip":        "192.168.1.1", // Same IP as first hit
+					"ip":        "192.168.1.1",       // Same IP as first hit
 				},
 			},
 		},
@@ -412,16 +414,83 @@ func TestService_calculateDashboardSummary(t *testing.T) {
 		},
 	}
 
-	summary := s.calculateDashboardSummary(analytics, result)
+	// Two days of range, so average QPS is 550 requests over 172800 seconds.
+	req := &DashboardQueryRequest{
+		StartTime: 1640995200, // 2022-01-01T00:00:00Z
+		EndTime:   1641168000, // 2022-01-03T00:00:00Z
+	}
+	aggregates := &scanAggregates{
+		TotalBytes:   123456,
+		PeakMinutePV: 120,
+	}
+
+	summary := s.calculateDashboardSummary(analytics, result, aggregates, req)
 
 	assert.Equal(t, 2, summary.TotalUV)   // 2 unique IPs from hits
 	assert.Equal(t, 550, summary.TotalPV) // Total hits from result
 
 	// Average daily values (2 days)
-	assert.InDelta(t, 1.0, summary.AvgDailyUV, 0.01) // 2 total UV / 2 days = 1
+	assert.InDelta(t, 1.0, summary.AvgDailyUV, 0.01)   // 2 total UV / 2 days = 1
 	assert.InDelta(t, 275.0, summary.AvgDailyPV, 0.01) // (300 + 250) / 2
 
 	// Peak hour should be hour 1 with 200 PV
 	assert.Equal(t, 1, summary.PeakHour)
 	assert.Equal(t, 200, summary.PeakHourTraffic)
+
+	// Traffic and rate figures come from the scan aggregates
+	assert.Equal(t, int64(123456), summary.TotalTraffic)
+	assert.InDelta(t, 550.0/172800.0, summary.AvgQPS, 0.000001)
+	assert.InDelta(t, 2.0, summary.PeakQPS, 0.000001) // 120 requests in the busiest minute
+}
+
+func TestService_calculateDashboardSummaryWithoutAggregates(t *testing.T) {
+	mockSearcher := &MockSearcher{}
+	s := NewService(mockSearcher).(*service)
+
+	analytics := &DashboardAnalytics{}
+	result := &searcher.SearchResult{TotalHits: 0}
+	req := &DashboardQueryRequest{StartTime: 1640995200, EndTime: 1640995200}
+
+	// An empty range must not divide by zero and a nil aggregate must not panic.
+	summary := s.calculateDashboardSummary(analytics, result, nil, req)
+
+	assert.Equal(t, 0, summary.TotalPV)
+	assert.Equal(t, int64(0), summary.TotalTraffic)
+	assert.InDelta(t, 0.0, summary.AvgQPS, 0.000001)
+	assert.InDelta(t, 0.0, summary.PeakQPS, 0.000001)
+}
+
+// The daily buckets must follow the zone the caller picked its days in. A UTC
+// server bucketing a Shanghai day by UTC date would split it in two and leave
+// the requested date with only the rows after 08:00 local time.
+func TestService_calculateTimeBucketStats_DailyBucketsFollowRequestZone(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	require.NoError(t, err)
+
+	dayStart := time.Date(2026, 11, 20, 0, 0, 0, 0, shanghai)
+	dayEnd := dayStart.AddDate(0, 0, 1).Add(-time.Second)
+
+	mockSearcher := &MockSearcher{}
+	mockSearcher.On("Search", mock.Anything, mock.AnythingOfType("*searcher.SearchRequest")).Return(&searcher.SearchResult{
+		TotalHits: 2,
+		Hits: []*searcher.SearchHit{
+			// 00:30 local, still Nov 19 in UTC.
+			{Fields: map[string]interface{}{"timestamp": float64(time.Date(2026, 11, 19, 16, 30, 0, 0, time.UTC).Unix()), "ip": "192.0.2.1"}},
+			// 18:00 local, Nov 20 in UTC too.
+			{Fields: map[string]interface{}{"timestamp": float64(time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC).Unix()), "ip": "192.0.2.2"}},
+		},
+	}, nil)
+	s := NewService(mockSearcher).(*service)
+
+	_, daily, _ := s.calculateTimeBucketStats(context.Background(), &DashboardQueryRequest{
+		StartTime: dayStart.Unix(),
+		EndTime:   dayEnd.Unix(),
+		Location:  shanghai,
+	})
+
+	require.Len(t, daily, 1)
+	assert.Equal(t, "2026-11-20", daily[0].Date)
+	assert.Equal(t, dayStart.Unix(), daily[0].Timestamp)
+	assert.Equal(t, 2, daily[0].PV)
+	assert.Equal(t, 2, daily[0].UV)
 }

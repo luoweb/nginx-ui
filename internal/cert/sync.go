@@ -3,17 +3,17 @@ package cert
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
-	"os"
 
-	"github.com/0xJacky/Nginx-UI/internal/helper"
 	"github.com/0xJacky/Nginx-UI/internal/nginx"
+	"github.com/0xJacky/Nginx-UI/internal/nodeauth"
 	"github.com/0xJacky/Nginx-UI/internal/notification"
-	"github.com/0xJacky/Nginx-UI/internal/transport"
 	"github.com/0xJacky/Nginx-UI/model"
 	"github.com/0xJacky/Nginx-UI/query"
 	"github.com/go-acme/lego/v5/certcrypto"
+	"github.com/samber/lo"
 	"github.com/uozi-tech/cosy/logger"
 )
 
@@ -24,38 +24,43 @@ type SyncCertificatePayload struct {
 	SSLCertificate        string             `json:"ssl_certificate"`
 	SSLCertificateKey     string             `json:"ssl_certificate_key"`
 	KeyType               certcrypto.KeyType `json:"key_type"`
+	// Delegated marks a certificate the sender issued for this node and keeps
+	// renewing, so a record of this node for the same files stops renewing.
+	Delegated bool `json:"delegated,omitempty"`
 }
 
+// SyncToRemoteServer pushes the certificate files to the nodes configured on
+// the certificate and to the sync nodes of every site and stream that loads
+// it, so a renewal reaches each node that serves the certificate.
 func SyncToRemoteServer(c *model.Cert) (err error) {
-	if c.SSLCertificatePath == "" || c.SSLCertificateKeyPath == "" || len(c.SyncNodeIds) == 0 {
+	if c.SSLCertificatePath == "" || c.SSLCertificateKeyPath == "" {
+		return
+	}
+	if c.IsDelegated() {
+		return syncDelegated(c)
+	}
+
+	nodeIDs := lo.Uniq(append(append([]uint64{}, c.SyncNodeIds...), referencingNodeIDs(c)...))
+	if len(nodeIDs) == 0 {
 		return
 	}
 
 	nginxConfPath := nginx.GetConfPath()
-	if !helper.IsUnderDirectory(c.SSLCertificatePath, nginxConfPath) {
-		return e.NewWithParams(50006, ErrPathIsNotUnderTheNginxConfDir.Error(), c.SSLCertificatePath, nginxConfPath)
+	for _, path := range []string{c.SSLCertificatePath, c.SSLCertificateKeyPath} {
+		if nginx.IsUnderDirectory(path, nginxConfPath) {
+			continue
+		}
+		// Files outside the configuration directory are managed on each node
+		// by other means. Only an explicit sync target makes that an error.
+		if len(c.SyncNodeIds) == 0 {
+			return nil
+		}
+		return e.NewWithParams(50006, ErrPathIsNotUnderTheNginxConfDir.Error(), path, nginxConfPath)
 	}
 
-	if !helper.IsUnderDirectory(c.SSLCertificateKeyPath, nginxConfPath) {
-		return e.NewWithParams(50006, ErrPathIsNotUnderTheNginxConfDir.Error(), c.SSLCertificateKeyPath, nginxConfPath)
-	}
-
-	certBytes, err := os.ReadFile(c.SSLCertificatePath)
+	payload, err := newSyncPayload(c.Name, c.SSLCertificatePath, c.SSLCertificateKeyPath, c.GetKeyType())
 	if err != nil {
 		return
-	}
-	keyBytes, err := os.ReadFile(c.SSLCertificateKeyPath)
-	if err != nil {
-		return
-	}
-
-	payload := &SyncCertificatePayload{
-		Name:                  c.Name,
-		SSLCertificatePath:    c.SSLCertificatePath,
-		SSLCertificateKeyPath: c.SSLCertificateKeyPath,
-		SSLCertificate:        string(certBytes),
-		SSLCertificateKey:     string(keyBytes),
-		KeyType:               c.GetKeyType(),
 	}
 
 	payloadBytes, err := json.Marshal(payload)
@@ -64,7 +69,7 @@ func SyncToRemoteServer(c *model.Cert) (err error) {
 	}
 
 	q := query.Node
-	nodes, _ := q.Where(q.ID.In(c.SyncNodeIds...)).Find()
+	nodes, _ := q.Where(q.ID.In(nodeIDs...)).Find()
 	for _, node := range nodes {
 		go func() {
 			err := deploy(node, c, payloadBytes)
@@ -77,6 +82,28 @@ func SyncToRemoteServer(c *model.Cert) (err error) {
 	return
 }
 
+// newSyncPayload reads a certificate pair from the Nginx target filesystem
+// into the body accepted by the /api/cert_sync endpoint of a node.
+func newSyncPayload(name, certPath, keyPath string, keyType certcrypto.KeyType) (*SyncCertificatePayload, error) {
+	certBytes, err := nginx.ReadFile(certPath)
+	if err != nil {
+		return nil, err
+	}
+	keyBytes, err := nginx.ReadFile(keyPath)
+	if err != nil {
+		return nil, err
+	}
+
+	return &SyncCertificatePayload{
+		Name:                  name,
+		SSLCertificatePath:    certPath,
+		SSLCertificateKeyPath: keyPath,
+		SSLCertificate:        string(certBytes),
+		SSLCertificateKey:     string(keyBytes),
+		KeyType:               keyType,
+	}, nil
+}
+
 type SyncNotificationPayload struct {
 	StatusCode int    `json:"status_code"`
 	CertName   string `json:"cert_name"`
@@ -84,13 +111,17 @@ type SyncNotificationPayload struct {
 	Response   string `json:"response"`
 }
 
-func deploy(node *model.Node, c *model.Cert, payloadBytes []byte) (err error) {
-	t, err := transport.NewTransport()
+func deploy(node *model.Node, c *model.Cert, payloadBytes []byte) error {
+	_, err := deployWithReply(node, c, payloadBytes)
+	return err
+}
+
+// deployWithReply sends a certificate to a node and returns the reply of the
+// node, which names the record the node keeps the certificate in.
+func deployWithReply(node *model.Node, c *model.Cert, payloadBytes []byte) (respBody []byte, err error) {
+	client, err := nodeauth.NewHTTPClient(node, 0)
 	if err != nil {
 		return
-	}
-	client := http.Client{
-		Transport: t,
 	}
 	url, err := node.GetUrl("/api/cert_sync")
 	if err != nil {
@@ -100,14 +131,13 @@ func deploy(node *model.Node, c *model.Cert, payloadBytes []byte) (err error) {
 	if err != nil {
 		return
 	}
-	req.Header.Set("X-Node-Secret", node.Token)
 	resp, err := client.Do(req)
 	if err != nil {
 		return
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err = io.ReadAll(resp.Body)
 	if err != nil {
 		return
 	}
@@ -122,7 +152,7 @@ func deploy(node *model.Node, c *model.Cert, payloadBytes []byte) (err error) {
 	if resp.StatusCode != http.StatusOK {
 		notification.Error("Sync Certificate Error",
 			"Sync Certificate %{cert_name} to %{node_name} failed", notificationPayload)
-		return
+		return respBody, fmt.Errorf("node %s answered %s", node.Name, resp.Status)
 	}
 
 	notification.Success("Sync Certificate Success",

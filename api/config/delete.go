@@ -2,10 +2,10 @@ package config
 
 import (
 	"net/http"
-	"os"
 
 	"github.com/0xJacky/Nginx-UI/internal/config"
 	"github.com/0xJacky/Nginx-UI/internal/helper"
+	"github.com/0xJacky/Nginx-UI/internal/nginx"
 	"github.com/gin-gonic/gin"
 	"github.com/uozi-tech/cosy"
 )
@@ -50,8 +50,12 @@ func DeleteConfig(c *gin.Context) {
 		return
 	}
 
+	if !stat.IsDir() && rejectManagedSiteFile(c, fullPath) {
+		return
+	}
+
 	// Delete the file or directory
-	err = os.RemoveAll(fullPath)
+	err = nginx.RemoveAll(fullPath)
 	if err != nil {
 		cosy.ErrHandler(c, err)
 		return
@@ -65,7 +69,7 @@ func DeleteConfig(c *gin.Context) {
 
 	// Sync deletion to remote servers if configured
 	if len(json.SyncNodeIds) > 0 {
-		err = config.SyncDeleteOnRemoteServer(fullPath, json.SyncNodeIds)
+		err = config.SyncDeleteOnRemoteServer(c.Request.Context(), fullPath, json.SyncNodeIds)
 		if err != nil {
 			cosy.ErrHandler(c, err)
 			return

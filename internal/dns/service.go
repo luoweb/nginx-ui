@@ -78,6 +78,11 @@ func (s *Service) ListDomains(ctx context.Context, opts DomainListOptions) ([]*m
 		keyword := "%" + opts.Keyword + "%"
 		d = d.Where(dao.Domain.Like(keyword)).
 			Or(dao.Description.Like(keyword))
+		// Domains are persisted as punycode, so a term entered in Unicode has to be
+		// matched in its ASCII spelling as well.
+		if ascii := ToASCIIName(opts.Keyword); ascii != "" && ascii != strings.ToLower(opts.Keyword) {
+			d = d.Or(dao.Domain.Like("%" + ascii + "%"))
+		}
 	}
 
 	return d.Order(dao.UpdatedAt.Desc()).FindByPage(offset, perPage)
@@ -170,6 +175,24 @@ func (s *Service) ListRecords(ctx context.Context, domainID uint64, opts RecordL
 	defer cancel()
 
 	return provider.ListRecords(ctxWithTimeout, domain.Domain, opts.Filter)
+}
+
+// ListRecordLines lists provider-supported DNS resolution lines for the given domain.
+func (s *Service) ListRecordLines(ctx context.Context, domainID uint64) ([]RecordLine, error) {
+	domain, provider, err := s.prepareProvider(ctx, domainID)
+	if err != nil {
+		return nil, err
+	}
+
+	lineProvider, ok := provider.(RecordLineProvider)
+	if !ok {
+		return []RecordLine{}, nil
+	}
+
+	ctxWithTimeout, cancel := context.WithTimeout(ctx, providerTimeout)
+	defer cancel()
+
+	return lineProvider.ListRecordLines(ctxWithTimeout, domain.Domain)
 }
 
 // CreateRecord creates a DNS record under the domain.
@@ -286,7 +309,10 @@ func ensureDomainUnique(ctx context.Context, domain string, credentialID uint64,
 }
 
 func normalizeDomain(value string) (string, error) {
-	domain := strings.Trim(strings.ToLower(value), ".")
+	// Internationalized domains are stored as punycode so the persisted value is
+	// always the canonical ASCII form the DNS protocol and provider APIs use, and
+	// so both spellings of one domain collapse to the same uniqueness key.
+	domain := ToASCIIName(strings.Trim(value, "."))
 	if domain == "" || !domainPattern.MatchString(domain) {
 		return "", cosy.WrapErrorWithParams(ErrInvalidDomain, value)
 	}
@@ -304,15 +330,19 @@ func toProviderCredential(credential *model.DnsCredential) (*Credential, error) 
 			values[key] = trimmed
 		}
 	}
-	if len(values) == 0 {
-		return nil, ErrInvalidCredential
-	}
 
 	additional := make(map[string]string)
 	for key, val := range credential.Config.Configuration.Additional {
 		if trimmed := strings.TrimSpace(val); trimmed != "" {
 			additional[key] = trimmed
 		}
+	}
+
+	// Some providers authenticate from ambient identity (an Azure managed identity,
+	// for example) and carry only additional settings, so a credential is empty only
+	// when both maps are. Providers that do need secrets report the missing field.
+	if len(values) == 0 && len(additional) == 0 {
+		return nil, ErrInvalidCredential
 	}
 
 	code := credential.Config.Code
@@ -334,6 +364,14 @@ func sanitizeRecordInput(input RecordInput) RecordInput {
 	input.Name = strings.TrimSpace(input.Name)
 	input.Content = strings.TrimSpace(input.Content)
 	input.Type = strings.ToUpper(strings.TrimSpace(input.Type))
+	if input.Line != nil {
+		line := strings.TrimSpace(*input.Line)
+		if line == "" {
+			input.Line = nil
+		} else {
+			input.Line = &line
+		}
+	}
 	if input.TTL <= 0 {
 		input.TTL = 600
 	}
